@@ -14,14 +14,14 @@ from app.strategies import strategies as strat_mod
 from app.strategies.base import Direction
 from app.strategies.strategies import (
     EMARSIPullback15mStrategy, FirstCandleBreakoutStrategy, MomentumBurstStrategy,
-    PivotBounceStrategy, build_strategies,
+    PivotBounceStrategy, build_original_strategies,
 )
 from tests.helpers import run
 from tests.test_three_strategies import OPEN, at, evaluate, expand
 
 
 def test_eight_strategies_are_registered():
-    names = [s.name for s in build_strategies("NIFTY")]
+    names = [s.name for s in build_original_strategies("NIFTY")]
     assert names[-5:] == ["FIRST_CANDLE_BREAKOUT", "EMA_RSI_PULLBACK_15M", "PIVOT_BOUNCE",
                           "MOMENTUM_BURST", "CPR_VWAP"]
     from app.services.trading.regime_rules import REGIME_RULES
@@ -74,6 +74,17 @@ def test_first_candle_needs_the_10_point_buffer_and_ends_at_1000():
                   + [(22010.0, 22080.0, 22005.0, 22075.0)], 5)       # the 10:00-10:05 bar
     with at(50):
         assert evaluate(FirstCandleBreakoutStrategy(), late) is None
+
+
+@pytest.mark.parametrize("outside", [22055.0, 21965.0])
+def test_first_candle_requires_a_fresh_cross_after_a_missed_entry(outside):
+    flat = (outside, outside, outside, outside)
+    candles = expand([FIRST, flat, flat], 5)
+    with at(15):
+        assert evaluate(FirstCandleBreakoutStrategy(), candles) is None
+    candles += expand([FIRST, flat], 5, OPEN + timedelta(minutes=15))
+    with at(25):
+        assert evaluate(FirstCandleBreakoutStrategy(), candles) is not None
 
 
 def test_first_candle_short_once_per_direction():
@@ -136,6 +147,30 @@ def test_ema_rsi_pullback_long(monkeypatch):
     assert old.spot_t1 == pytest.approx(old.spot_entry + risk, abs=0.01)
     assert old.spot_target == pytest.approx(old.spot_entry + 2 * risk, abs=0.01)
     assert old.exit_at == "14:45"
+
+
+def test_morning_only_pullback_excludes_midday_even_before_the_global_gate(monkeypatch):
+    from app.core.trading_params import TradingParams
+
+    hist, today, _ = _fifteen_candles()
+    # Move the same setup to the 11:30 boundary.
+    for bar in today:
+        bar["timestamp"] = (strat_mod._ts(bar) + timedelta(minutes=45)).isoformat()
+    original = strat_mod.rsi
+
+    def touch(cl, n):
+        values = original(cl, n)
+        values[-2] = 45
+        return values
+
+    monkeypatch.setattr(strat_mod, "rsi", touch)
+    with at(135):
+        for enabled in (False, True):
+            p = TradingParams(ema_rsi_morning_only=enabled)
+            monkeypatch.setattr(strat_mod, "params", lambda: p)
+            s = EMARSIPullback15mStrategy()
+            s.history = hist + today
+            assert (run(s.evaluate(today, {})) is None) == enabled
 
 
 def test_ema_rsi_pullback_needs_the_rsi_touch(monkeypatch):
@@ -228,6 +263,23 @@ def test_momentum_burst_long_plan():
     assert plan["spot_stop"] == 22040.0                               # third candle's low
     assert plan["spot_target"] > 22068.0 + 15 * 1.5
     assert plan["exit_at"] == "14:30"
+
+
+def test_momentum_experiment_uses_actual_fill_and_rejects_tight_stops(monkeypatch):
+    from app.core.trading_params import TradingParams
+    hist, today = _burst_bars()
+    monkeypatch.setattr(strat_mod, "params", lambda: TradingParams(momentum_2r=True))
+    with at(30):
+        s = MomentumBurstStrategy()
+        t = expand(today, 5)
+        s.history = expand(hist, 5, OPEN - timedelta(days=1)) + t
+        sig = run(s.evaluate(t, {}))
+    plan = xp.ExitPlan.from_dict(sig.exit_plan)
+    assert plan.at_fill(22059.95) is None
+    filled = plan.at_fill(22060)
+    assert filled.spot_stop == 22040 and filled.spot_target == 22100
+    assert filled.invalidation_level is None and filled.exit_at is None
+    assert plan.at_fill(plan.spot_target) is None
 
 
 def test_momentum_burst_needs_atr_above_15():

@@ -1,6 +1,7 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
+  devIndicators: false,
 
   // The app uses no next/image. Unoptimized images skip the Image Optimization
   // API, the subject of several unpatched Next 14 advisories (docs/FRONTEND_AUDIT.md).

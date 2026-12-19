@@ -7,7 +7,8 @@ import { queryKeys } from "@/lib/queryKeys";
 import { cn } from "@/lib/utils";
 import { DataSurface } from "@/components/ui/DataSurface";
 import { Skeleton } from "@/components/ui/Skeleton";
-import { STRATEGY_META } from "./strategyMeta";
+import { Badge } from "@/components/ui/Badge";
+import { PAPER_STRATEGIES } from "./strategyMeta";
 import type { TradingConfig } from "@/types/trading";
 
 // Strategy enable flags as real keyboard-operable switches (Space/Enter), with an optimistic
@@ -44,12 +45,8 @@ function StrategyList({ cfg }: { cfg: TradingConfig }) {
     },
   });
 
-  const known = new Set(STRATEGY_META.map((s) => s.key));
-  const items = [
-    ...STRATEGY_META,
-    ...Object.keys(flags).filter((k) => !known.has(k)).map((k) => ({ key: k, label: k.replace(/_/g, " "), edge: "" })),
-  ];
-  const activeCount = items.filter((s) => flags[s.key] !== false).length;
+  const items = PAPER_STRATEGIES;
+  const activeCount = items.filter((s) => flags[s.key] === true).length;
 
   return (
     <div className="space-y-3">
@@ -61,7 +58,7 @@ function StrategyList({ cfg }: { cfg: TradingConfig }) {
       </div>
       <ul className="space-y-1">
         {items.map((s, i) => {
-          const enabled = flags[s.key] !== false;
+          const enabled = flags[s.key] === true;
           const labelId = `strategy-${s.key}-label`;
           return (
             <li
@@ -74,8 +71,11 @@ function StrategyList({ cfg }: { cfg: TradingConfig }) {
               <div className="flex min-w-0 items-center gap-2.5">
                 <span aria-hidden="true" className="w-4 shrink-0 text-right font-mono text-micro text-text-3">{i + 1}</span>
                 <div className="min-w-0">
-                  <div id={labelId} className={cn("truncate text-table font-medium", enabled ? "text-text-1" : "text-text-2")}>{s.label}</div>
-                  {s.edge && <div className="truncate text-micro normal-case tracking-normal text-text-2">{s.edge}</div>}
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span id={labelId} className={cn("text-table font-medium", enabled ? "text-text-1" : "text-text-2")}>{s.label}</span>
+                    {s.experiment && <Badge intent="warning">Experimental</Badge>}
+                  </div>
+                  <div className="text-micro normal-case tracking-normal text-text-2">{s.edge}</div>
                 </div>
               </div>
               <button
@@ -84,6 +84,7 @@ function StrategyList({ cfg }: { cfg: TradingConfig }) {
                 aria-checked={enabled}
                 aria-labelledby={labelId}
                 data-strategy={s.key}
+                disabled={toggle.isPending || !(s.key in flags)}
                 onClick={() => toggle.mutate({ name: s.key, enabled: !enabled })}
                 className={cn(
                   "relative h-5 w-9 shrink-0 rounded-full border transition-colors",

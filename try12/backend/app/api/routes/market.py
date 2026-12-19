@@ -10,14 +10,14 @@ Market data endpoints:
   POST /market/feed/subscribe            — add tokens to live feed
   WS   /market/ws/{token}               — WebSocket stream for frontend
 """
-import asyncio
 import json
 import logging
 from dataclasses import asdict
 from datetime import date, datetime
 from typing import Literal, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket
+from app.api.dashboard_stream import relay
 from redis.exceptions import RedisError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, desc
@@ -75,10 +75,12 @@ async def get_bulk_ltp(req: LTPBulkRequest):
     return LTPBulkResponse(data=data)
 
 
-@router.get("/tick/{token}", response_model=TickResponse)
-async def get_tick(token: str):
+@router.get("/tick/{token}", response_model=Optional[TickResponse])
+async def get_tick(token: str, optional: bool = False):
     """Get full tick snapshot (LTP + OHLC + OI + bid/ask) from Redis."""
     tick = await redis_cache.get_tick(token)
+    if not tick and optional:
+        return None
     if not tick:
         raise HTTPException(status_code=404, detail=f"No tick data for token {token}")
     return TickResponse(**tick)
@@ -150,30 +152,22 @@ async def get_candles(
 ):
     """
     Get OHLC candles for a token.
-    Native interval: Redis first (fast), falls back to PostgreSQL — unchanged.
+    Combine short cached windows with persisted candles. Cache wins on overlap.
     Non-1m intervals with fewer than `count` native rows are resampled from
     one-minute data (Redis merged with the ohlc table).
     """
-    # Native interval — cache-first exactly as before
-    cached = await redis_cache.get_candles(token, interval, count)
-    if interval == "ONE_MINUTE":
-        if cached:
-            return [CandleResponse(**c) for c in cached]
-        rows = await _load_db_candles(db, token, interval, count)
-        if not rows:
+    native, _ = await _load_candles(db, token, interval, count)
+    if interval == "ONE_MINUTE" or len(native) >= count:
+        if not native:
             raise HTTPException(status_code=404, detail="No candle data found")
-        return [CandleResponse(**r) for r in rows]
-
-    if len(cached) >= count:
-        return [CandleResponse(**c) for c in cached]
-    native_db = await _load_db_candles(db, token, interval, count)
-    if len(native_db) >= count:
-        return [CandleResponse(**r) for r in native_db]
+        return [CandleResponse(**row) for row in native]
 
     # Resample fallback from one-minute data
     minutes = INTERVAL_MINUTES[interval]
     one_min, _ = await _load_candles(db, token, "ONE_MINUTE", min(count * minutes, RESAMPLE_SOURCE_CAP))
     if not one_min:
+        if native:
+            return [CandleResponse(**row) for row in native]
         raise HTTPException(status_code=404, detail="No candle data found")
     bars = resample_candles(
         one_min, minutes, token=token, interval=interval, symbol=one_min[-1].get("symbol"),
@@ -276,19 +270,22 @@ async def get_levels(
 @router.get("/option-chain/{underlying}", response_model=OptionChainResponse)
 async def get_option_chain(
     underlying: str,
-    expiry: Optional[str] = Query(None, description="YYYY-MM-DD, defaults to nearest"),
+    expiry: Optional[date] = Query(None, description="YYYY-MM-DD, defaults to nearest"),
     db: AsyncSession = Depends(get_db),
 ):
     """
     Get the full option chain for NIFTY or BANKNIFTY.
     Merges live LTP from Redis with instrument metadata from DB.
-    Calculates PCR and max pain.
+    Calculates PCR when call open interest is available.
     """
     underlying = underlying.upper()
 
+    if underlying not in ("NIFTY", "BANKNIFTY"):
+        raise HTTPException(status_code=400, detail="Unknown underlying")
+
     # Resolve expiry
     if expiry:
-        expiry_date = date.fromisoformat(expiry)
+        expiry_date = expiry
     else:
         result = await db.execute(
             select(Instrument.expiry)
@@ -296,7 +293,7 @@ async def get_option_chain(
                 Instrument.name == underlying,
                 Instrument.instrument_type == InstrumentType.OPTIDX,
                 Instrument.is_active == True,
-                Instrument.expiry >= date.today(),
+                Instrument.expiry >= datetime.now(IST).date(),
             )
             .order_by(Instrument.expiry)
             .limit(1)
@@ -480,28 +477,7 @@ async def websocket_tick_stream(websocket: WebSocket, token: str):
     await websocket.accept()
     logger.info("Frontend WS connected for token %s", token)
 
-    import redis.asyncio as aioredis
-    from app.core.config import settings
-
-    pubsub_client = aioredis.from_url(
-        settings.REDIS_URL, encoding="utf-8", decode_responses=True
-    )
-    pubsub = pubsub_client.pubsub()
-    await pubsub.subscribe(f"feed:{token}")
-
-    try:
-        async for message in pubsub.listen():
-            if message["type"] == "message":
-                try:
-                    await websocket.send_text(message["data"])
-                except WebSocketDisconnect:
-                    break
-    except (WebSocketDisconnect, asyncio.CancelledError):
-        pass
-    finally:
-        await pubsub.unsubscribe(f"feed:{token}")
-        await pubsub_client.aclose()
-        logger.info("Frontend WS disconnected for token %s", token)
+    await relay(websocket, f"feed:{token}")
 
 
 @router.websocket("/ws/option-chain/{underlying}")
@@ -520,8 +496,6 @@ async def websocket_option_chain(websocket: WebSocket, underlying: str):
     MAX_CHANNELS = 120  # ~60 strikes × CE+PE; more than enough for ATM ± 30
 
     await websocket.accept()
-    import redis.asyncio as aioredis
-    from app.core.config import settings
     from sqlalchemy import select
     from app.db.models.instrument import Instrument, InstrumentType
     from app.db.base import AsyncSessionLocal
@@ -536,7 +510,7 @@ async def websocket_option_chain(websocket: WebSocket, underlying: str):
                     Instrument.name == underlying.upper(),
                     Instrument.instrument_type == InstrumentType.OPTIDX,
                     Instrument.is_active == True,
-                    Instrument.expiry >= date.today(),
+                    Instrument.expiry >= datetime.now(IST).date(),
                 )
                 .order_by(Instrument.expiry)
                 .limit(MAX_CHANNELS + 1)  # fetch only what we'll use
@@ -556,41 +530,4 @@ async def websocket_option_chain(websocket: WebSocket, underlying: str):
         await websocket.close(code=1000)
         return
 
-    pubsub_client = aioredis.from_url(
-        settings.REDIS_URL, encoding="utf-8", decode_responses=True,
-        max_connections=2,  # pubsub only needs 1 connection
-    )
-    pubsub = pubsub_client.pubsub()
-    channels = [f"feed:{t}" for t in tokens]
-    await pubsub.subscribe(*channels)
-    logger.info("WS option-chain %s: subscribed to %d channels", underlying, len(channels))
-
-    async def _listen():
-        async for message in pubsub.listen():
-            if message["type"] == "message":
-                await websocket.send_text(message["data"])
-
-    async def _ping():
-        """Keep connection alive and detect dead clients."""
-        while True:
-            await asyncio.sleep(20)
-            await websocket.send_text('{"ping":1}')
-
-    listen_task = asyncio.create_task(_listen())
-    ping_task   = asyncio.create_task(_ping())
-
-    try:
-        done, pending = await asyncio.wait(
-            [listen_task, ping_task],
-            return_when=asyncio.FIRST_EXCEPTION,
-        )
-        for t in pending:
-            t.cancel()
-    except (WebSocketDisconnect, asyncio.CancelledError):
-        listen_task.cancel()
-        ping_task.cancel()
-    finally:
-        await pubsub.unsubscribe(*channels)
-        await pubsub_client.aclose()
-        logger.info("WS option-chain %s: disconnected (%d channels released)", underlying, len(channels))
-
+    await relay(websocket, *(f"feed:{token}" for token in tokens), heartbeat=True)

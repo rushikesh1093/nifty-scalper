@@ -124,7 +124,7 @@ const JobCard = forwardRef<HTMLDivElement, { job: JobRecord; untracked: boolean 
             Open run {job.run_id}
           </Link>
         ) : (
-          <Link href="/backtest" className="inline-block text-table font-semibold text-accent underline underline-offset-2">
+          <Link href="/backtest/advanced" className="inline-block text-table font-semibold text-accent underline underline-offset-2">
             Run id not reported — see the runs list
           </Link>
         )

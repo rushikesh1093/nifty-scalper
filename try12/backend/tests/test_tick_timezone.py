@@ -17,6 +17,34 @@ UTC = timezone.utc
 IST = timezone(timedelta(hours=5, minutes=30))
 
 
+def test_only_closed_session_candles_reach_the_indicator_cache(monkeypatch):
+    from unittest.mock import AsyncMock, MagicMock
+    from app.services.market_data import tick_writer as writer
+    from tests.helpers import run
+
+    db = AsyncMock()
+    factory = MagicMock()
+    factory.return_value.__aenter__.return_value = db
+    monkeypatch.setattr(writer, "AsyncSessionLocal", factory)
+    push = AsyncMock()
+    monkeypatch.setattr(writer.redis_cache, "push_candle", push)
+    stamps = ["2026-12-11T15:29", "2026-12-11T15:30", "2026-12-13T10:00",
+              "2026-12-13T17:45", "2026-12-14T09:14", "2026-12-14T09:15", "2026-12-14T09:16"]
+    ticks = [TickData(token="26000", exchange="NSE", ltp=22000,
+                      received_at=datetime.fromisoformat(t).replace(tzinfo=IST)) for t in stamps]
+    run(writer.TickWriter()._flush_buffer(ticks))
+    assert [call.args[2]["timestamp"][:16] for call in push.await_args_list] == [stamps[0], stamps[5]]
+    raw, candles = db.execute.await_args_list
+
+    def timestamps(call):
+        params = call.args[0].compile().params
+        return [value.astimezone(IST).isoformat()[:16] for key, value in params.items()
+                if key.startswith("timestamp_")]
+
+    assert timestamps(raw) == stamps
+    assert timestamps(candles) == [stamps[0], stamps[5]]
+
+
 def test_default_received_at_is_aware_utc():
     tick = TickData(token="99926000", exchange="NSE", ltp=22600.0)
     assert tick.received_at.tzinfo is not None

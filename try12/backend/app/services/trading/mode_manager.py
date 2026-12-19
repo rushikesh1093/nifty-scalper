@@ -41,7 +41,7 @@ def config_write_violations(row, updates: dict) -> list[str]:
     NEW violations block a write, so an unrelated pre-existing problem (which
     startup check 6 reports) never makes the row uneditable."""
     from app.core.trading_params import validate_overrides
-    from app.runtime.live import _overlay_columns
+    from app.runtime.live import _overlay_columns, paper_overrides
 
     base = _params_overlay(row)
     cols = set(_overlay_columns())
@@ -52,8 +52,8 @@ def config_write_violations(row, updates: dict) -> list[str]:
                 merged.pop(k, None)
             else:
                 merged[k] = v
-    before = set(validate_overrides(base))
-    return [v for v in validate_overrides(merged) if v not in before]
+    before = set(validate_overrides(paper_overrides(base)))
+    return [v for v in validate_overrides(paper_overrides(merged)) if v not in before]
 
 class ModeManager:
 
@@ -144,8 +144,7 @@ class ModeManager:
         a day, 3 open positions, 3 lots, ₹6,000 / 3% daily loss). The legacy
         patches below apply to an existing row only and are fractions of its
         capital:
-          max_open_positions = max(2, floor(capital / trade_amount × 0.6))
-                             → 60% max deployment across concurrent positions
+          max_open_positions = 1 when missing or invalid
           max_daily_loss    = 5% of capital only when INVALID (<= 0 or > capital);
                               an operator's value inside (0, capital] is kept
         """
@@ -214,7 +213,6 @@ class ModeManager:
             # display cache (NULL = derived), and a stored value that diverges
             # from fixed_fraction_pct × capital is refused by startup check 6
             # rather than silently rewritten (design §9.5, §11).
-            trade_amount = cfg.trade_amount or capital * 0.20
 
             if cfg.max_lots_per_trade < 1:
                 patches["max_lots_per_trade"] = max(1, min(5, int(capital / 10_000)))
@@ -223,16 +221,10 @@ class ModeManager:
                     cfg.max_lots_per_trade, patches["max_lots_per_trade"],
                 )
 
-            # max_open_positions: should allow 60% deployment max
-            # At ₹15k cap with ₹3k/trade: 3 positions = ₹9k = 60% → correct
-            # At ₹15k cap with ₹10k/trade (wrong): 6 positions = ₹60k → wrong
-            ideal_pos = max(2, int(capital / trade_amount * 0.6))
-            if (cfg.max_open_positions or 0) < 2 or (cfg.max_open_positions or 0) * trade_amount > capital:
-                patches["max_open_positions"] = ideal_pos
-                logger.warning(
-                    "max_open_positions was %d — reset to %d to fit within capital ₹%.0f.",
-                    cfg.max_open_positions or 0, ideal_pos, capital,
-                )
+            # Never widen a valid operator limit. Exposure is enforced at entry.
+            if (cfg.max_open_positions or 0) < 1:
+                patches["max_open_positions"] = 1
+                logger.warning("Invalid max_open_positions corrected to one.")
 
             # max_daily_loss: reset only when invalid. It used to be reset whenever it
             # exceeded 20% of capital, which silently undid an operator's limit on
@@ -550,7 +542,7 @@ class ModeManager:
 
     async def get_capital_summary(self) -> dict:
         """Returns the full capital breakdown for the frontend."""
-        from app.services.trading.risk_gate import round_to_500
+        from app.services.trading.risk_gate import daily_trade_cap, round_to_500
         cfg = await self.get_config()
         if not cfg:
             return {}
@@ -584,7 +576,7 @@ class ModeManager:
             "max_daily_loss":     ctx().cfg.max_daily_loss,
             "max_daily_loss_pct": ctx().cfg.max_daily_loss_pct,
             "daily_trades":       daily_trades,
-            "max_trades_per_day": ctx().cfg.max_trades_per_day,
+            "max_trades_per_day": daily_trade_cap(ctx().cfg),
             "open_positions":     open_positions,
             "max_open_positions": ctx().cfg.max_open_positions,
             "circuit_breaker":    breached,
@@ -648,7 +640,7 @@ class ModeManager:
 
     async def update_strategy_flag(self, strategy_name: str, enabled: bool):
         cfg   = await self.get_config()
-        flags = cfg.strategy_flags or {}
+        flags = dict(cfg.strategy_flags or {})
         flags[strategy_name] = enabled
         await self.update_config(strategy_flags=flags)
 

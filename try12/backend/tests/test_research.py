@@ -114,6 +114,70 @@ def test_harness_runs_the_live_class_and_fills_at_the_next_open():
     assert t.stop0 == 22060.0 - 50.0                              # live 50-pt cap
 
 
+def test_fill_requires_the_immediate_next_minute_and_an_unbroken_stop():
+    for gap in (True, False):
+        session = _breakout_day(date(2024, 1, 2))
+        if gap:
+            session.candles.pop(10)
+        else:
+            session.candles[10].update(open=22000, low=21999)
+        assert sim.run_days(FirstCandleBreakoutStrategy, [session], [], None, "BASE") == []
+
+
+def test_session_clock_and_vwap_after_a_missing_minute():
+    seen = []
+
+    class Probe:
+        BAR_MINUTES = 3
+
+        async def evaluate(self, candles, indicators):
+            seen.append((candles[-1]["timestamp"].minute, indicators["vwap"]))
+
+    session = _day(date(2024, 1, 2), [(10, 11, 9, 10), (20, 21, 19, 20)], fill_to=8)
+    session.candles.pop(1)
+    sim.run_days(Probe, [session], [], None, "BASE")
+    assert seen == [(17, 15), (20, 18)]
+
+
+def test_bar_index_matches_uncached_partial_and_gapped_prefixes():
+    from app.research.eight_strategy import BarIndex
+    from app.strategies.indicators import resample
+    bars = _breakout_day(date(2024, 1, 2)).candles
+    bars.pop(21)
+    cached = BarIndex(bars)
+    for n in (1, 3, 5, 15):
+        for start, end in ((0, 10), (1, 29), (4, 33), (19, 72)):
+            assert cached(bars[start:end], n) == resample(bars[start:end], n)
+
+
+def test_review_selects_on_training_only_and_respects_portfolio_limits():
+    from app.research import eight_review as review
+    train = dict(day="2024-01-02", entry_time="10:00", exit_time="10:20", side="BUY",
+                 r_gross=1, r_net=0.8, risk_pts=20, hold_min=20, f_body=1, f_move15=2, f_opening=3)
+    future = dict(train, day=review.SPLIT, r_net=500, side="SELL")
+    assert review.choose({"BASE": [train]}) == review.choose({"BASE": [train, future]})
+    later = dict(train, entry_time="10:21", exit_time="10:30")
+    third = dict(train, entry_time="11:00", exit_time="11:10")
+    assert review.portfolio([train, dict(train, entry_time="10:20"), later, third, future]) == [
+        train, later, future]
+
+
+def test_quote_matching_requires_a_valid_exit_for_the_same_contract():
+    from app.research import eight_review as review
+    r = dict(strategy="X", variant="BASE", day="2026-10-29", side="SELL", plan_entry=23000,
+             entry_time="10:00", exit_time="10:20")
+    minute, end = "2026-10-29T10:00", "2026-10-29T10:20"
+    expiry = date(2026, 11, 3)
+    universe = {minute: {expiry}}
+    quotes = {(minute, str(expiry), 23000, "PE"): (110, 111),
+              (end, str(expiry), 23050, "PE"): (120, 121)}
+    assert review.quote_replay([r], (quotes, universe))[0]["status"] == "MISSING_BID"
+    quotes[(end, str(expiry), 23000, "PE")] = (120, 121)
+    match, simultaneous = review.quote_replay([r, dict(r, exit_time="10:00")], (quotes, universe))
+    assert match["buy"] > 111 and match["sell"] < 120 and match["charges"] > 0
+    assert simultaneous["status"] == "UNSEQUENCED"
+
+
 def test_no_future_candle_changes_an_earlier_signal():
     rng = random.Random(3)
     days = []

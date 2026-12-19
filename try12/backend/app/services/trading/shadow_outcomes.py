@@ -61,27 +61,30 @@ def shadow_outcome(plan_dict: dict, strategy_name: str, signal_time: datetime,
     plan = xp.ExitPlan.from_dict(plan_dict)
     t = signal_time if signal_time.tzinfo else signal_time.replace(tzinfo=IST)
     start = t.astimezone(IST).replace(second=0, microsecond=0)
-    idx = next((i for i, c in enumerate(today) if c["timestamp"] >= start), None)
-    risk = plan.sign * (plan.spot_entry - plan.spot_stop)
-    if idx is None or risk <= 0:
+    idx = next((i for i, c in enumerate(today) if c["timestamp"] == start), None)
+    signal_spot = plan.spot_entry
+    plan = plan.at_fill(today[idx]["open"]) if idx is not None else None
+    risk = round(plan.sign * (plan.spot_entry - plan.spot_stop), 2) if plan else 0
+    if risk <= 0:
         return {"r_net": None, "exit": NO_FILL, "hold_min": None}
     fill = today[idx]
     tr = sim.Trade(strategy=strategy_name, variant="SHADOW", day=str(start.date()), side=plan.side,
                    signal_time=start.strftime("%H:%M"), entry_time=fill["timestamp"].strftime("%H:%M"),
-                   plan_entry=plan.spot_entry, entry=fill["open"], stop0=plan.spot_stop,
+                   plan_entry=signal_spot, entry=fill["open"], stop0=plan.spot_stop,
                    target=plan.spot_target, risk_pts=round(risk, 2), entry_idx=idx)
     pts = (tr.entry + plan.sign * plan.premium_target_pts / sim.ASSUMED_DELTA
            if plan.premium_target_pts else None)
     pos = sim._OpenPosition(tr, plan, None, fill["timestamp"], pts)
     strat = next((s for s in build_strategies("NIFTY") if s.name == strategy_name), None)
     closed = False
+    session_vwap = sim.session_vwaps(today)
     for i in range(idx, len(today)):
         if sim._step_candle(pos, today[i], i):
             closed = True
             break
         if strat is not None:
             strat.history = (history_before + today[:i + 1])[-sim.HISTORY_CANDLES:]
-            reason = strat.candle_exit(plan, today[:i + 1], {})
+            reason = strat.candle_exit(plan, today[:i + 1], {"vwap": float(session_vwap[i])})
             if reason:
                 sim._finish(pos, i, today[i]["close"], reason,
                             today[i]["timestamp"] + timedelta(minutes=1))

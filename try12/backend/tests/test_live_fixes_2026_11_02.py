@@ -71,7 +71,7 @@ def test_cpr_vwap_takes_only_the_days_first_break(runtime_ctx):
     s.set_prev_session(day, SimpleNamespace(high=23118.1, low=22905.1, close=23053.1))
     assert s.prev_session_problem() is None
 
-    up = _bars_day(day, [23030, 23060, 23090, 23110, 23120])     # opens above: a call break
+    up = _bars_day(day, [23030, 23030, 23090, 23110, 23120])     # crosses on the 09:30 close
     sig = None
     for k in range(5, len(up) + 1, 5):
         sig = run(s.evaluate(up[:k], {})) or sig

@@ -25,7 +25,7 @@ function ChainStats() {
           const rows: [string, React.ReactNode][] = [
             ["Underlying", chain.underlying],
             ["Expiry",     chain.expiry ?? "—"],
-            ["Spot LTP",   <PriceText key="spot" value={chain.underlying_ltp} />],
+            ["Spot LTP",   <PriceText key="spot" value={chain.underlying_ltp > 0 ? chain.underlying_ltp : null} />],
             ["PCR (OI)",   chain.pcr != null
               ? <span key="pcr" className={cn("font-semibold", chain.pcr > 1 ? "text-green" : "text-red")}>{chain.pcr.toFixed(3)}</span>
               : "—"],
@@ -51,14 +51,14 @@ function ChainStats() {
 
 export default function TerminalPage() {
   return (
-    <div className="mx-auto max-w-[2400px] space-y-4 p-4">
+    <div className="mx-auto max-w-[1760px] space-y-4 p-3 lg:p-6">
       <h1 className="sr-only">Market terminal</h1>
       <SpotTicker />
 
-      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_360px] 2xl:grid-cols-[minmax(0,1fr)_420px]">
+      <div className="grid grid-cols-1 gap-4 xl:grid-cols-[minmax(0,1fr)_360px] 2xl:grid-cols-[minmax(0,1fr)_350px]">
         {/* Left: chart + levels hero, then the chain and its OI distribution */}
         <div className="min-w-0 space-y-4">
-          <div className="grid grid-cols-1 gap-4 2xl:grid-cols-[minmax(0,1fr)_420px]">
+          <div className="grid grid-cols-1 gap-4 min-[1750px]:grid-cols-[minmax(0,1fr)_360px]">
             <div className="min-w-0"><CandleChart /></div>
             <LevelsPanel className="min-w-0" />
           </div>

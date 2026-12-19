@@ -31,6 +31,27 @@ HIST_RETRY_DELAYS_S = (1.5, 3.0, 6.0, 12.0)
 _hist_lock = asyncio.Lock()
 _hist_last = 0.0
 
+# Only background option charts use the slower lane. Sleep outside the
+# shared HTTP lock so index and futures warm-up can proceed independently.
+OPTION_HISTORY_SPACING = 1.65
+OPTION_HISTORY_BACKOFF = (65., 125., 245.)
+_option_ready_at = 0.0
+_option_lock = asyncio.Lock()
+
+
+def _option_delay(resp, attempt):
+    from email.utils import parsedate_to_datetime
+    delay = OPTION_HISTORY_BACKOFF[min(attempt, len(OPTION_HISTORY_BACKOFF) - 1)]
+    value = getattr(resp, "headers", {}).get("Retry-After", "").strip()
+    if value.isdigit():
+        return max(delay, float(value))
+    if value:
+        try:
+            return max(delay, parsedate_to_datetime(value).timestamp() - time.time())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return delay
+
 
 # Session lifetime. AngelOne sessions last about 8 h; we treat one as expired at
 # 7 h, and the session keeper (run_session_keeper) renews an existing session
@@ -424,6 +445,7 @@ class AngelClient:
         interval: str,
         from_date: str,
         to_date: str,
+        *, option_chart: bool = False,
     ) -> list[list]:
         """
         Fetch historical OHLC candles.
@@ -432,12 +454,44 @@ class AngelClient:
         from_date / to_date: "YYYY-MM-DD HH:MM"
         Returns: [[timestamp, open, high, low, close, volume], ...]
         """
-        global _hist_last
         await self.ensure_logged_in()
         http = await self._client()
         body = {"exchange": exchange, "symboltoken": symbol_token, "interval": interval,
                 "fromdate": from_date, "todate": to_date}
-        for attempt in range(len(HIST_RETRY_DELAYS_S) + 1):
+        if option_chart:
+            async with _option_lock:
+                resp = await self._chart_request(http, body)
+        else:
+            resp = await self._history_request(http, body)
+        resp.raise_for_status()
+        data = resp.json()
+        if not data.get("status"):
+            logger.warning("getCandleData: %s", data.get("message"))
+            return []
+        return data.get("data", []) or []
+
+    async def _chart_request(self, http, body):
+        global _option_ready_at
+        for attempt in range(len(OPTION_HISTORY_BACKOFF) + 1):
+            wait = _option_ready_at - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                resp = await self._history_request(http, body, retries=())
+            finally:
+                _option_ready_at = time.monotonic() + OPTION_HISTORY_SPACING
+            if not _rate_limited(resp):
+                return resp
+            delay = _option_delay(resp, attempt)
+            _option_ready_at = time.monotonic() + delay
+            logger.warning("Option history throttled for %s. Queue paused %.1fs",
+                           body["symboltoken"], delay)
+        return resp
+
+    async def _history_request(self, http, body, retries=HIST_RETRY_DELAYS_S):
+        global _hist_last
+        exchange, symbol_token = body["exchange"], body["symboltoken"]
+        for attempt in range(len(retries) + 1):
             async with _hist_lock:                      # one at a time, spaced out
                 wait = HIST_MIN_INTERVAL_S - (time.monotonic() - _hist_last)
                 if wait > 0:
@@ -445,18 +499,13 @@ class AngelClient:
                 resp = await http.post("/rest/secure/angelbroking/historical/v1/getCandleData",
                                        json=body, headers=_session.auth_headers)
                 _hist_last = time.monotonic()
-            if not _rate_limited(resp) or attempt == len(HIST_RETRY_DELAYS_S):
+            if not _rate_limited(resp) or attempt == len(retries):
                 break
-            delay = HIST_RETRY_DELAYS_S[attempt]
+            delay = retries[attempt]
             logger.info("getCandleData rate-limited (%s %s) — retry %d after %.1fs",
                         exchange, symbol_token, attempt + 1, delay)
             await asyncio.sleep(delay)
-        resp.raise_for_status()
-        data = resp.json()
-        if not data.get("status"):
-            logger.warning("getCandleData: %s", data.get("message"))
-            return []
-        return data.get("data", []) or []
+        return resp
 
     async def get_ltp(self, exchange: str, symbol_token: str, trading_symbol: str = "") -> dict:
         """LTP for a single symbol (REST fallback when WebSocket is down)."""

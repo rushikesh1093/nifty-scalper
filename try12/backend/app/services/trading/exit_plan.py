@@ -11,7 +11,7 @@ trade: "BUY" for a CE (profits when spot rises), "SELL" for a PE.
 
 Fields
 ------
-spot_entry          spot at the signal (entry is the next bar's open ≈ this close)
+spot_entry          signal close on the signal, observed entry spot on the position
 spot_stop           exit when spot trades at/through it (moves to entry on T1 / BE)
 spot_target         full exit when spot reaches it (ORB)
 spot_t1             book half and move the stop to entry (pullback)
@@ -28,10 +28,12 @@ strategy runner on every candle close.
 """
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
+from math import isfinite
 from typing import Optional
 
 # Exit reasons (paper_positions.exit_reason is String(20); "_STALE" may be appended)
+SETUP_FAILED    = "SETUP_FAILED"
 SPOT_SL         = "SPOT_SL"
 TARGET          = "TARGET"
 TIME_EXIT       = "TIME_EXIT"
@@ -73,13 +75,15 @@ class ExitPlan:
     # The strategy's own square-off, IST "HH:MM" (earlier than the session's).
     exit_at:             Optional[str] = None
     # ATR chandelier trail (FIRST_CANDLE_BREAKOUT): the 5-min ATR(14) at the
-    # signal and the best spot price since entry (chandelier_update). None = off.
-    trail_atr:           Optional[float] = None
-    trail_extreme:       Optional[float] = None
-    # ATR chandelier trail (FIRST_CANDLE_BREAKOUT): the 5-min ATR(14) at the
     # signal and the best spot price seen since entry. None = no chandelier.
     trail_atr:           Optional[float] = None
     trail_extreme:       Optional[float] = None
+
+    # A close back through this spot level invalidates the entry setup.
+    invalidation_level: Optional[float] = None
+    # Optional fixed-R paper experiment. Recompute the target once at entry.
+    target_r: Optional[float] = None
+    min_spot_risk: Optional[float] = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -95,6 +99,24 @@ class ExitPlan:
     def sign(self) -> int:
         return 1 if self.side == "BUY" else -1
 
+    def at_fill(self, spot: float) -> Optional["ExitPlan"]:
+        """Anchor breakeven and trail to the entry observation. Never move
+        structural levels to chase a signal whose stop or trigger has passed.
+        Invalidation levels remain candle-close rules.
+        """
+        if not isfinite(spot) or spot <= 0:
+            return None
+        plan = replace(self, spot_entry=spot,
+                       trail_extreme=spot if self.trail_atr else self.trail_extreme)
+        if plan.validate():
+            return None
+        risk = round(plan.sign * (spot - plan.spot_stop), 2)
+        if risk <= 0 or (plan.min_spot_risk is not None and risk < plan.min_spot_risk):
+            return None
+        if plan.target_r is not None:
+            plan.spot_target = round(spot + plan.sign * plan.target_r * risk, 2)
+        return plan
+
     def validate(self) -> list[str]:
         """Violations; empty means usable. The stop must be on the losing side
         of entry and every target on the winning side."""
@@ -102,6 +124,10 @@ class ExitPlan:
         s = self.sign
         if self.side not in ("BUY", "SELL"):
             out.append(f"side={self.side!r} must be BUY or SELL")
+        for name in ("target_r", "min_spot_risk"):
+            value = getattr(self, name)
+            if value is not None and (not isfinite(value) or value <= 0):
+                out.append(f"{name} must be finite and positive")
         if not (s * (self.spot_entry - self.spot_stop) > 0):
             out.append(f"spot_stop={self.spot_stop} is not beyond entry={self.spot_entry} "
                        f"against a {self.side}")
@@ -134,7 +160,7 @@ def breached(side: str, price: float, level: Optional[float]) -> bool:
 def tick_action(plan: ExitPlan, spot: Optional[float],
                 hold_minutes: Optional[float], now_t=None) -> Optional[str]:
     """The first spot/time action due on this tick, in priority order:
-    SPOT_SL → TARGET (spot) → T1_PARTIAL → BREAKEVEN → TIME_EXIT → SESSION_EXIT.
+    SPOT_SL → TARGET (spot) → TIME_EXIT → SESSION_EXIT → T1_PARTIAL → BREAKEVEN.
     A missing spot price skips the spot checks (the premium stop still runs).
     *now_t* is the IST wall time (naive) for the plan's exit_at."""
     if spot is not None and spot > 0:
@@ -142,10 +168,6 @@ def tick_action(plan: ExitPlan, spot: Optional[float],
             return SPOT_SL
         if reached(plan.side, spot, plan.spot_target):
             return TARGET
-        if not plan.t1_done and reached(plan.side, spot, plan.spot_t1):
-            return T1_PARTIAL
-        if not plan.breakeven_done and reached(plan.side, spot, plan.breakeven_trigger):
-            return BREAKEVEN
     if (plan.time_stop_minutes is not None and hold_minutes is not None
             and hold_minutes >= plan.time_stop_minutes):
         return TIME_EXIT
@@ -153,6 +175,11 @@ def tick_action(plan: ExitPlan, spot: Optional[float],
         hh, mm = (int(x) for x in plan.exit_at.split(":")[:2])
         if (now_t.hour, now_t.minute) >= (hh, mm):
             return SESSION_EXIT
+    if spot is not None and spot > 0:
+        if not plan.t1_done and reached(plan.side, spot, plan.spot_t1):
+            return T1_PARTIAL
+        if not plan.breakeven_done and reached(plan.side, spot, plan.breakeven_trigger):
+            return BREAKEVEN
     return None
 
 
@@ -162,22 +189,6 @@ def move_stop_to_entry(plan: ExitPlan) -> ExitPlan:
         return plan          # stop is already past entry in our favour
     plan.spot_stop = plan.spot_entry
     return plan
-
-
-CHANDELIER_ATR_MULT = 2.0
-
-
-def chandelier_update(plan: ExitPlan, high: float, low: float) -> bool:
-    """One completed candle for an ATR-chandelier plan: the best price since
-    entry moves with the candle, and the stop trails CHANDELIER_ATR_MULT ×
-    trail_atr behind it, only ever tightening. True if the stop moved."""
-    if not plan.trail_atr:
-        return False
-    best = high if plan.side == "BUY" else low
-    if plan.trail_extreme is None or reached(plan.side, best, plan.trail_extreme):
-        plan.trail_extreme = best
-    level = round(plan.trail_extreme - plan.sign * CHANDELIER_ATR_MULT * plan.trail_atr, 2)
-    return tighten_stop(plan, level)
 
 
 CHANDELIER_ATR_MULT = 2.0

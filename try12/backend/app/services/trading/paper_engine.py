@@ -39,6 +39,7 @@ import asyncio
 import logging
 import math
 import time as _time
+from dataclasses import replace
 from datetime import datetime, date, time as dtime, timezone, timedelta
 from typing import Optional
 
@@ -176,7 +177,7 @@ class PaperEngine:
           strategy/study/regime gates
           → risk_gate.evaluate_pre_selection   (checks 0-11b: every cap and halt)
           → option_selector.select(base_amount, regime_multiplier)
-          → option momentum, risk_gate.evaluate_sizing (check 12), ATR-vs-SL
+          → risk_gate.evaluate_sizing (check 12), ATR-vs-SL
           → risk_gate.enter  (lock → 13a trade cap → 13b capital → insert → commit)
         Nothing is reserved, so every refusal leaves nothing to release. Every
         refusal records one no_trade_decisions row and a SKIPPED signal.
@@ -257,7 +258,7 @@ class PaperEngine:
                     spot_price=signal.spot_price,
                     sl_pct=signal.sl_pct,
                     target_pct=signal.target_pct,
-                    params=p,
+                    params=p, strategy_name=signal.strategy_name,
                     base_amount=fraction.base_amount,
                     regime_multiplier=regime_multiplier,
                 )
@@ -282,41 +283,43 @@ class PaperEngine:
                 status_reason="No option available")
             return False
 
-        lot_size = selected.lot_size
+        plan = xp.ExitPlan.from_dict(signal.exit_plan)
+        sizing_signal = signal
+        spot_entry = getattr(signal, "spot_price", None) or None
+        if plan is not None:
+            spot_entry = await self._spot_price(signal.underlying)
+            if spot_entry is None or not math.isfinite(spot_entry) or spot_entry <= 0:
+                await self._reject(signal, Stage.SELECTION, no_trade.ReasonCode.TICK_UNAVAILABLE,
+                                   "No fresh spot for the entry plan", selection=result)
+                return False
+            plan = plan.at_fill(spot_entry)
+            if plan is None:
+                await self._reject(signal, Stage.ENTRY, no_trade.ReasonCode.PLAN_EXPIRED,
+                                   "Spot crossed a plan level or left too little stop distance", selection=result,
+                                   context={"spot": spot_entry, "signal_spot": signal.spot_price})
+                return False
+            # Size the actual stop distance. Preserve the original signal for auditing.
+            sizing_signal = replace(signal, spot_price=spot_entry, exit_plan=plan.to_dict())
 
-        # ── Option momentum confirmation (the candidate's own tick, §10.3) ────
-        # The option's LTP must not be falling at entry: buying into weakness is
-        # the biggest cause of immediate SL hits. Skipped when the tick carried
-        # no open; fails closed if the check itself errors.
-        try:
-            opt_open = float(getattr(selected, "tick_open", 0) or 0)
-            opt_now = float(selected.ltp or 0)
-            if opt_open > 0 and opt_now > 0:
-                falling_pct = (opt_open - opt_now) / opt_open * 100
-                if falling_pct > 2.0:
-                    await self._reject(
-                        signal, Stage.SELECTION, no_trade.ReasonCode.OPTION_MOMENTUM_FAIL,
-                        f"Option momentum check FAILED — LTP falling {falling_pct:.1f}% "
-                        f"this candle (open={opt_open:.2f} now={opt_now:.2f}). "
-                        f"Skipping to avoid buying into weakness.",
-                        selection=result)
-                    return False
-        except Exception as _e:
-            logger.error("[PaperEngine] Option momentum check error — signal rejected: %s", _e,
-                         exc_info=True)
-            await self._reject(signal, Stage.SELECTION,
-                               no_trade.ReasonCode.OPTION_MOMENTUM_FAIL,
-                               f"momentum check errored: {_e}", selection=result)
-            return False
-
-        # ── Phase two: check 12, lots from the fill and the lot size ──────────
+        # Try the highest-ranked contract that fits the actual fill, lot size
+        # and remaining risk budget. A market-data or risk-state error is final.
         async with sessions()() as db:
-            sized = await risk_gate.evaluate_sizing(
-                db, signal, selected, fraction=fraction, regime_multiplier=regime_multiplier)
+            for candidate in result.ranked or [selected]:
+                sized = await risk_gate.evaluate_sizing(
+                    db, sizing_signal, candidate, fraction=fraction, regime_multiplier=regime_multiplier)
+                if sized.allowed:
+                    selected = candidate
+                    break
+                if sized.code in (no_trade.ReasonCode.RR_INSUFFICIENT, no_trade.ReasonCode.COSTS_EXCEED_EDGE,
+                                  no_trade.ReasonCode.DAILY_LOSS_CAP):
+                    continue
+                if sized.sizing is None or sized.sizing.reject is None:
+                    break
         if not sized.allowed:
             await self._reject(signal, sized.stage, sized.code, sized.reason,
                                context=sized.context, selection=result)
             return False
+        lot_size = selected.lot_size
         sizing = sized.sizing
         actual_entry = sizing.expected_entry_fill
         entry_fill_source = sized.context.get("fill_source", "LTP_FALLBACK")
@@ -325,18 +328,11 @@ class PaperEngine:
         slippage = round(actual_entry - ltp, 2)
 
         # ── SL / target on the ACTUAL entry; initial risk is written once ─────
-        eff_sl = fills.plan_sl_pct(actual_entry, signal.sl_pct, signal.exit_plan,
-                                   getattr(selected, "delta_est", None), p)
-        sl, tgt, rr, target_stretched = fills.entry_levels(
-            actual_entry, eff_sl, signal.target_pct, p.min_rr)
-        plan = xp.ExitPlan.from_dict(signal.exit_plan)
-        if plan is not None and plan.premium_target_pts:
-            # A premium-point target (Supertrend scalp) is the plan's own target
-            tgt = fills.ceil_tick(actual_entry + plan.premium_target_pts)
-            rr = (tgt - actual_entry) / (actual_entry - sl) if actual_entry > sl else 0.0
-            target_stretched = False
+        sl = sized.context["stop_loss"]
+        tgt = sized.context["target"]
+        rr = round(sized.context["risk_reward"], 2)
+        target_stretched = sized.context["target_stretched"]
         initial_risk = round(actual_entry - sl, 2)
-        rr = round(rr, 2)
 
         qty = lots * lot_size
         brokerage = fills.brokerage(lots, p)
@@ -379,7 +375,6 @@ class PaperEngine:
                                "Kill switch activated during entry", selection=result)
             return False
 
-        spot_entry = getattr(signal, "spot_price", None) or None
         iv_entry, delta_entry = _greeks(actual_entry, spot_entry, selected.strike,
                                         selected.expiry, selected.option_type, now_utc())
 
@@ -429,14 +424,14 @@ class PaperEngine:
             iv_entry          = iv_entry,
         )
 
-        async def _insert(db: AsyncSession) -> int:
+        async def _insert(db: AsyncSession) -> tuple[int, int]:
             sig_id = await self._save_signal(
                 signal, SignalStatus.SELECTED, selected=selected, sl=sl, tgt=tgt, rr=rr,
                 db=db, commit=False, selection=result)
             pos.signal_id = sig_id
             db.add(pos)
             await db.flush()
-            return pos.id
+            return pos.id, sig_id
 
         try:
             async with sessions()() as db:
@@ -446,6 +441,7 @@ class PaperEngine:
                     advisory_used=float(sized.context.get("open_capital_used", 0.0)),
                     duplicate_token=selected.token,
                     duplicate_symbol=selected.symbol,
+                    strategy_name=signal.strategy_name,
                     direction_key=(signal.underlying,
                                    "CE" if signal.direction.value == "BUY" else "PE"),
                     insert=_insert)
@@ -468,7 +464,8 @@ class PaperEngine:
                                context=entered.context, selection=result)
             return False
 
-        pos_id = entered.result
+        pos_id, signal_id = entered.result
+        self._publish_recorded(signal, signal_id, SignalStatus.SELECTED, TradingMode.PAPER)
         logger.info(
             "[PaperEngine] ✅ OPENED %s | %s %s %.0f%s | "
             "entry=%.2f SL=%.2f TGT=%.2f R:R=%.2f | "
@@ -826,11 +823,15 @@ class PaperEngine:
             else:
                 new_sl, label = res
                 async with sessions()() as db:
-                    await db.execute(
+                    advanced = await db.execute(
                         update(PaperPosition)
-                        .where(PaperPosition.id == pos.id)
+                        .where(PaperPosition.id == pos.id, PaperPosition.run_id == ctx().run_id,
+                               PaperPosition.is_open.is_(True),
+                               func.coalesce(PaperPosition.trailing_sl, PaperPosition.stop_loss, 0) < new_sl)
                         .values(stop_loss=new_sl, trailing_sl=new_sl)
                     )
+                    if advanced.rowcount != 1:
+                        return
                     db.add(PositionEvent(
                         position_id=pos.id, run_id=ctx().run_id, event_type="TRAIL_ADVANCE",
                         occurred_at=now_utc(), price=float(ltp), from_value=live_sl,
@@ -861,14 +862,15 @@ class PaperEngine:
     # ── Exit plans (exit_plan.py) ─────────────────────────────────────────────
 
     async def _spot_price(self, underlying: str) -> Optional[float]:
-        """Fresh spot LTP, or None (a stale/missing spot only skips spot checks)."""
+        """Read spot and freshness from the same tick for entry and exit checks."""
         try:
             token = _spot_token(underlying)
-            spot = await market().get_ltp(token)
-            age = _tick_age_seconds(await market().get_tick(token))
+            tick = await market().get_tick(token)
+            spot = float((tick or {}).get("ltp") or 0)
+            age = _tick_age_seconds(tick)
         except Exception:
             return None
-        if not spot or age is None or age > params().stale_tick_seconds:
+        if not math.isfinite(spot) or spot <= 0 or age is None or age > params().stale_tick_seconds:
             return None
         return float(spot)
 
@@ -902,6 +904,11 @@ class PaperEngine:
                                        fill_reason=xp.SPOT_TARGET_FILL if action == xp.TARGET else None)
             self._forget(pos.id)
             return
+        if (params().forward_trio and pos.strategy_name == "MOMENTUM_BURST"
+                and pos.initial_stop_loss and pos.initial_stop_loss < pos.actual_entry
+                and max(pos.trailing_sl or 0, pos.stop_loss or 0) < pos.actual_entry
+                and ltp >= round(2 * pos.actual_entry - pos.initial_stop_loss, 2)):
+            await self._plan_stop_to_entry(pos, plan, ltp, "PREMIUM_1R")
         if action == xp.T1_PARTIAL:
             # Book half (needs >= 2 lots); the stop goes to entry either way
             if (pos.lots or 0) >= 2:
@@ -917,16 +924,20 @@ class PaperEngine:
 
     async def _plan_stop_to_entry(self, pos: PaperPosition, plan: "xp.ExitPlan",
                                   ltp: float, label: str) -> None:
-        """Spot stop → spot entry and premium stop → actual entry (never looser)."""
-        xp.move_stop_to_entry(plan)
+        """Protect the premium. Preserve Momentum's original index stop and target."""
+        if label != "PREMIUM_1R":
+            xp.move_stop_to_entry(plan)
         live_sl = pos.trailing_sl or pos.stop_loss
         new_sl = round(pos.actual_entry, 2)
         values = {"exit_plan": plan.to_dict()}
         if live_sl is None or new_sl > live_sl:
             values.update(stop_loss=new_sl, trailing_sl=new_sl)
         async with sessions()() as db:
-            await db.execute(update(PaperPosition).where(PaperPosition.id == pos.id)
-                             .values(**values))
+            advanced = await db.execute(update(PaperPosition).where(
+                PaperPosition.id == pos.id, PaperPosition.run_id == ctx().run_id,
+                PaperPosition.is_open.is_(True)).values(**values))
+            if advanced.rowcount != 1:
+                return
             db.add(PositionEvent(
                 position_id=pos.id, run_id=ctx().run_id, event_type="TRAIL_ADVANCE",
                 occurred_at=now_utc(), price=float(ltp), from_value=live_sl,
@@ -1038,7 +1049,8 @@ class PaperEngine:
         async with sessions()() as db:
             upd = await db.execute(
                 update(PaperPosition)
-                .where(PaperPosition.id == pos.id, PaperPosition.partial_skipped == False)  # noqa: E712
+                .where(PaperPosition.id == pos.id, PaperPosition.run_id == ctx().run_id,
+                       PaperPosition.is_open.is_(True), PaperPosition.partial_skipped.is_(False))
                 .values(partial_skipped=True)
             )
             if upd.rowcount == 1:
@@ -1097,7 +1109,8 @@ class PaperEngine:
         async with sessions()() as db:
             upd = await db.execute(
                 update(PaperPosition)
-                .where(PaperPosition.id == pos.id, PaperPosition.partial_closed == False)  # noqa: E712
+                .where(PaperPosition.id == pos.id, PaperPosition.run_id == ctx().run_id,
+                       PaperPosition.is_open.is_(True), PaperPosition.partial_closed.is_(False))
                 .values(
                     partial_closed      = True,
                     partial_exit_price  = fill,
@@ -1158,7 +1171,9 @@ class PaperEngine:
         p = params()
         async with sessions()() as db:
             result = await db.execute(
-                select(PaperPosition).where(PaperPosition.id == pos_id)
+                select(PaperPosition).where(PaperPosition.id == pos_id,
+                                            PaperPosition.run_id == ctx().run_id,
+                                            PaperPosition.is_open.is_(True)).with_for_update()
             )
             pos = result.scalar_one_or_none()
             if not pos or not pos.is_open:
@@ -1263,22 +1278,15 @@ class PaperEngine:
                 setattr(pos, k, v)
             outcome = build_outcome(pos, run_id=ctx().run_id, trading_day=trading_day(),
                                     params=p)
+            stats_error = None
             try:
-                await self._record_outcome(db, pos, outcome)
-                await db.commit()
-                stats_ok = True
+                async with db.begin_nested():
+                    await self._record_outcome(db, pos, outcome)
             except Exception as exc:
-                await db.rollback()
-                stats_ok = False
                 stats_error = exc
+            await db.commit()
 
-        if not stats_ok:
-            # The position is never left open because of a statistics failure:
-            # close-only retry, then a visible degradation row. reconcile_performance
-            # rebuilds the aggregates from paper_positions.
-            async with sessions()() as db2:
-                upd = await db2.execute(close_stmt)
-                await db2.commit()
+        if stats_error is not None:
             logger.error(
                 "[PaperEngine] stats write failed for pos %d — closed without stats, "
                 "run reconcile_performance to backfill: %s", pos_id, stats_error,
@@ -1292,9 +1300,6 @@ class PaperEngine:
                 context=no_trade.as_context(strategy_name=pos.strategy_name,
                                             regime=pos.entry_regime),
             )
-            if upd.rowcount != 1:
-                logger.info("[PaperEngine] pos %d already closed by another task — skipping", pos_id)
-                return
 
         logger.info(
             "[PaperEngine] 🔒 CLOSED pos %d | %s | exit=%.2f (%s) PnL=₹%.2f R=%s",
@@ -1456,33 +1461,14 @@ class PaperEngine:
             sig.selection_rejections = dict(selection.rejections)
             sig.score_breakdown = selection.score_table
 
-        async def _publish_recorded(channel: str, payload: dict) -> None:
-            try:
-                await market().publish_signal(channel, payload)
-            except Exception as exc:        # observability must never break persistence
-                logger.debug("Signal publish failed (non-fatal): %s", exc)
-
         async def _persist(session: AsyncSession) -> int:
             session.add(sig)
             if commit:
                 await session.commit()
                 await session.refresh(sig)
+                self._publish_recorded(signal, sig.id, status, mode, sig.skip_reason)
             else:
                 await session.flush()
-            payload = {                     # built before scheduling — never touches an expired instance
-                "event":       "SIGNAL_RECORDED",
-                "signal_id":   sig.id,
-                "strategy":    sig.strategy_name,
-                "underlying":  sig.underlying,
-                "direction":   sig.direction.value,
-                "status":      sig.status.value,
-                "time":        sig.signal_time.isoformat() if sig.signal_time else None,
-                "skip_reason": sig.skip_reason,
-            }
-            channel = "live_trade" if mode == TradingMode.LIVE else "paper_trade"
-            task = asyncio.create_task(_publish_recorded(channel, payload))   # fire-and-forget, never awaited
-            _bg_tasks.add(task)
-            task.add_done_callback(_bg_tasks.discard)
             return sig.id
 
         if db:
@@ -1490,12 +1476,37 @@ class PaperEngine:
         async with sessions()() as session:
             return await _persist(session)
 
+    @staticmethod
+    def _publish_recorded(signal: SignalEvent, signal_id: int, status: SignalStatus,
+                          mode: TradingMode, skip_reason: Optional[str] = None) -> None:
+        payload = {
+            "event": "SIGNAL_RECORDED",
+            "signal_id": signal_id,
+            "strategy": signal.strategy_name,
+            "underlying": signal.underlying,
+            "direction": signal.direction.value,
+            "status": status.value,
+            "time": signal.signal_time.isoformat() if signal.signal_time else None,
+            "skip_reason": skip_reason,
+        }
+        channel = "live_trade" if mode == TradingMode.LIVE else "paper_trade"
+
+        async def publish() -> None:
+            try:
+                await market().publish_signal(channel, payload)
+            except Exception as exc:
+                logger.debug("Signal publish failed (non-fatal): %s", exc)
+
+        task = asyncio.create_task(publish())
+        _bg_tasks.add(task)
+        task.add_done_callback(_bg_tasks.discard)
+
     # ── Manual close ──────────────────────────────────────────────────────────
 
     async def manual_close(self, pos_id: int) -> bool:
         async with sessions()() as db:
             result = await db.execute(
-                select(PaperPosition).where(PaperPosition.id == pos_id)
+                select(PaperPosition).where(PaperPosition.id == pos_id, PaperPosition.run_id == ctx().run_id)
             )
             pos = result.scalar_one_or_none()
             if not pos or not pos.is_open:

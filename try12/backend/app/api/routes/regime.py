@@ -164,23 +164,23 @@ async def get_strategy_map():
         NEVER_ENABLED, POSITION_MULTIPLIERS, REGIME_RULES,
     )
     from app.services.trading.strategy_orchestrator import strategy_orchestrator
-    from app.strategies.names import ALL_STRATEGY_NAMES
+    from app.strategies.names import PAPER_NAMES, paper_flags
 
     regimes = [
         {
             "regime": name,
-            "strategies": sorted(rule.enabled_strategies),
+            "strategies": sorted(rule.enabled_strategies.intersection(PAPER_NAMES)),
             "directions": sorted(rule.allowed_directions),
             "multiplier": rule.position_multiplier,
             "notes": rule.notes,
         }
         for name, rule in REGIME_RULES.items()
     ]
-    user_flags = ctx().user_flags.current()
+    user_flags = paper_flags(ctx().user_flags.current())
     current = []
     for u in ctx().cfg.underlyings:
         strategies = []
-        for name in ALL_STRATEGY_NAMES:
+        for name in PAPER_NAMES:
             enabled, reason = strategy_orchestrator.is_strategy_enabled(u, name)
             if not user_flags.get(name, True):
                 enabled, reason = False, "user_disabled"

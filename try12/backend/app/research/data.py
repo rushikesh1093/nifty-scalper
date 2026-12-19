@@ -113,7 +113,7 @@ def expiry_days(days: list[date]) -> set[date]:
 
 def load(path: str, start: Optional[date] = None, end: Optional[date] = None,
          hash_file: bool = True) -> Dataset:
-    con = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)
+    con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         spot: dict[date, list[dict]] = defaultdict(list)
         bad = 0
@@ -128,8 +128,8 @@ def load(path: str, start: Optional[date] = None, end: Optional[date] = None,
                 continue
             spot[cd["timestamp"].date()].append(cd)
 
-        # Futures: per day, the contract with the most volume that day (the
-        # store holds overlapping contracts; the near month dominates volume).
+        # Lock the contract before the first opening-range signal. Full-day
+        # volume would leak information from after the trade.
         fut: dict[tuple[date, str], list[dict]] = defaultdict(list)
         for token, ts, o, h, l, c, v in con.execute(
                 "select token, ts, open, high, low, close, volume from candles "
@@ -138,8 +138,11 @@ def load(path: str, start: Optional[date] = None, end: Optional[date] = None,
             if cd is not None:
                 fut[(cd["timestamp"].date(), token)].append(cd)
         fut_by_day: dict[date, list[dict]] = {}
-        for (d, _tok), rows in fut.items():
-            if d not in fut_by_day or sum(r["volume"] for r in rows) > sum(r["volume"] for r in fut_by_day[d]):
+        def opening_volume(rows):
+            return sum(r["volume"] for r in rows if r["timestamp"].time() < dtime(9, 30))
+
+        for (d, _tok), rows in sorted(fut.items()):
+            if d not in fut_by_day or opening_volume(rows) > opening_volume(fut_by_day[d]):
                 fut_by_day[d] = rows
 
         vix_open: dict[date, float] = {}

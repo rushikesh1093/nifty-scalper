@@ -23,7 +23,8 @@ APP_DIR = Path(__file__).resolve().parents[1] / "app"
 # The expected set is written out here on purpose rather than imported, so the
 # test cannot pass by both sides reading the same wrong source.
 CANONICAL = {"VWAP_EMA_PULLBACK", "ORB_BREAKOUT", "SUPERTREND_EMA", "FIRST_CANDLE_BREAKOUT",
-             "EMA_RSI_PULLBACK_15M", "PIVOT_BOUNCE", "MOMENTUM_BURST", "CPR_VWAP"}
+             "EMA_RSI_PULLBACK_15M", "PIVOT_BOUNCE", "MOMENTUM_BURST", "CPR_VWAP",
+             "AFTERNOON_CONTINUATION", "FAILED_GAP_DOWN", "LOWER_HIGH", "PRIOR_CLOSE_LOSS"}
 PHANTOM = re.compile(r"\b(PCR_SIGNAL|GAP_FILL)\b")
 
 
@@ -49,7 +50,7 @@ def test_orchestrator_universe_equals_the_canonical_names():
 def test_strategy_name_enum_matches_canonical():
     from app.strategies.names import ALL_STRATEGY_NAMES, StrategyName
     assert set(ALL_STRATEGY_NAMES) == CANONICAL
-    assert len(ALL_STRATEGY_NAMES) == 8
+    assert len(ALL_STRATEGY_NAMES) == 12
     assert {m.value for m in StrategyName} == CANONICAL
 
 
@@ -230,10 +231,11 @@ def test_strategy_map_endpoint(runtime_ctx, monkeypatch):
     assert {r["regime"] for r in body["regimes"]} == FOURTEEN_REGIMES
     nifty = next(c for c in body["current"] if c["underlying"] == "NIFTY")
     reasons = {s["name"]: s["reason"] for s in nifty["strategies"]}
-    assert reasons["SUPERTREND_EMA"] == "user_disabled"
-    assert reasons["ORB_BREAKOUT"] == "transition_cooldown"
+    assert "SUPERTREND_EMA" not in reasons and "ORB_BREAKOUT" not in reasons
+    assert reasons["FAILED_GAP_DOWN"] == "user_disabled"
+    assert reasons["MOMENTUM_BURST"] == "transition_cooldown"
     bank = next(c for c in body["current"] if c["underlying"] == "BANKNIFTY")
-    assert {s["reason"] for s in bank["strategies"]} == {"regime_unavailable"}
+    assert {s["reason"] for s in bank["strategies"]} == {"regime_unavailable", "user_disabled"}
 
 
 def test_no_module_emits_unknown_as_a_regime():

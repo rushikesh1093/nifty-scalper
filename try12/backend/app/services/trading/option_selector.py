@@ -53,7 +53,7 @@ import json
 import logging
 import math
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, time as dtime
 from typing import Optional
 
@@ -259,9 +259,8 @@ class ScoredCandidate:
     score_price_beh: float = 0.0
 
     # The single tick read that produced every price above (design §10.3): the
-    # hard filter, the score, the fill and the momentum check all judge THIS quote.
+    # hard filter, the score and the fill all judge THIS quote.
     tick_age_s:   Optional[float] = None
-    tick_open:    float = 0.0
 
     # Hard filter result (always passed=True for candidates that reach scoring)
     filter_result: FilterResult = None
@@ -717,7 +716,6 @@ def score_candidate(
         score_expiry    = round(s_expiry, 2),
         score_price_beh = round(s_pbehav, 2),
         tick_age_s      = age,
-        tick_open       = float(tick.get("open") or 0),
         filter_result   = hf,
     )
     return cand, hf
@@ -786,6 +784,7 @@ class OptionSelector:
         base_amount: float,
         regime_multiplier: float,
         expiry:      Optional[date] = None,
+        strategy_name: Optional[str] = None,
     ) -> SelectionResult:
         """
         Main entry point — returns a SelectionResult whose ``candidate`` is the
@@ -802,7 +801,7 @@ class OptionSelector:
         res = await self._select(
             db, direction, underlying, spot_price, sl_pct=sl_pct, target_pct=target_pct,
             params=params, base_amount=base_amount, regime_multiplier=regime_multiplier,
-            expiry=expiry)
+            expiry=expiry, strategy_name=strategy_name)
         _REJECTION_COUNTER.record(underlying, res)
         return res
 
@@ -819,7 +818,11 @@ class OptionSelector:
         base_amount: float,
         regime_multiplier: float,
         expiry:      Optional[date] = None,
+        strategy_name: Optional[str] = None,
     ) -> SelectionResult:
+        prefer_cheap = params.forward_trio and strategy_name == "EMA_RSI_PULLBACK_15M" and underlying == "NIFTY"
+        if prefer_cheap:
+            params = replace(params, max_otm_strikes=2)
         candidates, rejections, expiry_choice = await self._build_candidates(
             db, direction, underlying, spot_price, sl_pct=sl_pct, target_pct=target_pct,
             params=params, base_amount=base_amount, regime_multiplier=regime_multiplier,
@@ -839,6 +842,9 @@ class OptionSelector:
             return SelectionResult(None, rejections, evaluated, expiry_choice, n_fallback, [])
 
         candidates.sort(key=_candidate_sort_key, reverse=True)
+        if prefer_cheap:
+            atm = round(spot_price / NIFTY_STEP) * NIFTY_STEP
+            candidates.sort(key=lambda c: (abs(c.strike - atm) > NIFTY_STEP, c.ltp))
         self._log_table(candidates, underlying, sum(rejections.values()))
 
         best = candidates[0]
@@ -863,6 +869,7 @@ class OptionSelector:
         spot_price: float,
         *,
         n:          int,
+        expiry:     Optional[date] = None,
         sl_pct:     float,
         target_pct: float,
         params:     TradingParams,
@@ -873,7 +880,8 @@ class OptionSelector:
         SelectionResult as ``select``, with ``ranked`` truncated to *n*."""
         res = await self._select(
             db, direction, underlying, spot_price, sl_pct=sl_pct, target_pct=target_pct,
-            params=params, base_amount=base_amount, regime_multiplier=regime_multiplier)
+            params=params, base_amount=base_amount, regime_multiplier=regime_multiplier,
+            expiry=expiry)
         return SelectionResult(
             res.candidate, res.rejections, res.evaluated, res.expiry, res.ltp_only_fallbacks,
             res.score_table, ranked=res.ranked[:n])

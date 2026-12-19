@@ -14,7 +14,7 @@ type ReportMode = (typeof MODE_OPTIONS)[number];
 
 export function DownloadPdfButton() {
   const [days, setDays] = useState<number>(30);
-  const [mode, setMode] = useState<ReportMode>("ALL");
+  const [mode, setMode] = useState<ReportMode>("PAPER");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const daysId = useId();

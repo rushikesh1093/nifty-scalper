@@ -35,6 +35,7 @@ def setup_logging(level: str = "INFO", log_dir: Optional[str] = None,
             alerts = logging.getLogger("alerts")
             alerts.addHandler(_file_handler(d / "alerts.log", max_mb, backups))
     # Quieten noisy libs
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("websockets").setLevel(logging.WARNING)
     logging.getLogger("sqlalchemy.engine").setLevel(logging.WARNING)

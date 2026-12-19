@@ -23,6 +23,17 @@ const rupee = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? `�
 function Charts({ history, theme, gradientId }: { history: PnLHistory[]; theme: ChartTheme; gradientId: string }) {
   const { recharts: rc, color } = theme;
   const last = history[history.length - 1];
+  if (history.length === 1) {
+    return (
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <p className="font-semibold">{last.date} · Net P&amp;L</p>
+          <p className="mt-1 text-table text-text-2">One trading day in this range. The curve appears after a second day.</p>
+        </div>
+        <DeltaText value={last.net_pnl} prefix="₹" decimals={2} />
+      </div>
+    );
+  }
   return (
     <div className="space-y-3">
       <div className="flex items-baseline justify-between text-table text-text-2">

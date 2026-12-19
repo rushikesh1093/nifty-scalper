@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Paper monitor · Nifty Scalper</title>
+<style>
+:root{color-scheme:dark;--bg:#090e17;--panel:#101724;--line:#253247;--sub:#a7b6ce;--mint:#46dfba;--blue:#a9b4ff;--warn:#ffc77e}
+*{box-sizing:border-box}
+body{margin:0;font:14px/1.55 system-ui,sans-serif;font-variant-numeric:tabular-nums;color:#eef3ff;background:var(--bg)}
+nav,.row,.tools,.tabs,.brand,.between,.links{display:flex;align-items:center;gap:12px}
+nav{background:#101724;border-bottom:1px solid var(--line);padding:0 3%;gap:24px;min-height:62px;overflow:auto;white-space:nowrap}
+.brand{font-size:16px;color:white;font-weight:650;letter-spacing:-.4px}
+svg{background:#6066eb;color:white;border-radius:9px;padding:6px;width:32px;height:32px}
+a{color:var(--sub);text-decoration:none;font-weight:500}a:hover,button:hover{color:white}
+nav b{margin-left:auto;font-size:11px;letter-spacing:1.6px;color:var(--mint)}
+main{width:min(1250px,94%);margin:30px auto}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(25px,3vw,32px);letter-spacing:-1px;line-height:1.3}
+h2{font-size:16px;font-weight:600;letter-spacing:-.25px}h3{font-size:14px;font-weight:550}
+p,small,footer{font-size:13px;color:var(--sub)}p{margin-top:5px;max-width:95ch}
+button,select,input{font:inherit;color:inherit;padding:8px 13px;background:#172134;border:1px solid #32425b;border-radius:8px;cursor:pointer}
+input{cursor:text;max-width:100%}button:focus-visible,select:focus-visible,a:focus-visible,summary:focus-visible{outline:2px solid var(--mint);outline-offset:2px}
+.between{justify-content:space-between;flex-wrap:wrap}
+.tabs{gap:22px;overflow:auto;border-bottom:1px solid var(--line);margin:16px 0 20px}
+.tabs button{padding:12px 2px;background:none;border:none;border-radius:0;white-space:nowrap;color:var(--sub);border-bottom:2px solid transparent;font-size:13px;font-weight:550}
+.tabs button[aria-pressed=true]{color:var(--blue);border-color:var(--blue)}
+.tools{flex-wrap:wrap;margin-bottom:14px}.tools a,.links a{color:var(--blue)}
+.links{flex-wrap:wrap}
+.cards,.two{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:15px;margin:0 0 18px}
+.two{grid-template-columns:repeat(2,minmax(0,1fr))}
+article,section,details{min-width:0;background:var(--panel);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+article{padding:18px 20px;background:linear-gradient(125deg,#19243c,transparent 85%),var(--panel)}
+article:nth-child(2){background:linear-gradient(125deg,#113138,transparent 85%),var(--panel)}
+article strong{display:block;font-size:clamp(22px,2.6vw,30px);font-weight:600;letter-spacing:-.8px;line-height:1.3;margin:8px 0;overflow-wrap:anywhere}
+article small{display:block;font-size:12px}section,details{margin-bottom:16px}.two section{margin-bottom:0}
+section>header{padding:16px 19px;border-bottom:1px solid var(--line)}
+table{width:100%;border-collapse:collapse;text-align:right;font-size:13px;white-space:nowrap}
+.scroll{overflow:auto;max-height:65vh}th,td{padding:11px 17px;border-bottom:1px solid #222d40}
+tr:last-child td{border:0}tbody tr:hover{background:#ffffff04}
+th{font-size:12px;color:var(--sub);font-weight:500;position:sticky;top:0;background:#141e2e}
+td:first-child,th:first-child{text-align:left}td:first-child{color:#ccd7e9}
+.empty{padding:32px 18px;text-align:center;color:var(--sub)}
+summary{padding:13px 17px;cursor:pointer;font-weight:550}
+details[open]>summary{border-bottom:1px solid var(--line)}details .pad,.pad{padding:16px 18px}
+details section{border-radius:0;border:0;margin:0}details small{margin-left:12px}
+.warn,.good,.neutral{color:var(--warn)}.good{color:var(--mint)}.neutral{color:var(--blue)}
+#banner:not(:empty){background:#352a20;color:#ffdbac;border:1px solid #67472b;padding:12px 17px;border-radius:10px;margin:16px 0}
+#clock{display:flex;gap:7px;align-items:center;font-size:12px;color:var(--sub)}
+#clock:before{content:'';width:8px;height:8px;border-radius:100%;background:var(--blue)}
+#clock.stale:before{background:var(--warn)}
+footer{margin-top:16px;border-top:1px solid var(--line);padding:16px 0}
+pre{padding:12px 19px;overflow:auto;font-size:12px}
+.bar{height:5px;background:var(--line);border-radius:4px;overflow:hidden;margin:9px 0}
+.bar span{display:block;background:var(--mint);height:100%}
+@media(max-width:940px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:1fr}nav{gap:16px}}
+@media(max-width:580px){nav{min-height:52px;font-size:13px}.brand{font-size:0;gap:0}nav b{font-size:10px}main{margin-top:20px}.cards{gap:9px}article{padding:13px}article strong{font-size:21px}article h3{font-size:13px}.tabs{gap:18px}.tools{gap:7px}th,td{padding:10px 12px}select,input{font-size:13px}section>header{padding:14px}details small{display:block;margin:4px 0}}
+</style>
+</head>
+<body>
+<nav aria-label="Trading workspace">
+<a class="brand" href="http://127.0.0.1:3000/" aria-label="Nifty Scalper"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 17l7-7 5 5 8-9m-7 0h7v7"/></svg>Nifty Scalper</a>
+<a href="http://127.0.0.1:3000/">Market</a><a href="http://127.0.0.1:3000/trading">Trading</a>
+<a href="http://127.0.0.1:8018/">Forward test</a><b>READ ONLY</b>
+</nav>
+<main>
+<div class="between"><div><h1>Paper monitor</h1><p id="since">NIFTY options · Current and trial accounts</p></div>
+<div class="row"><span id="clock" role="status">Connecting…</span><button id="refresh">Refresh</button></div></div>
+<div id="banner" role="alert"></div>
+<div class="tabs" role="group" aria-label="Monitor views"></div>
+<div class="tools" id="filters" style="display:none">
+<select aria-label="Account" id="account"><option value="">Both accounts</option><option value="current">Current</option><option value="trial">Trial</option></select>
+<select aria-label="Strategy" id="strategy"><option value="">All strategies</option><option value="MOMENTUM_BURST">Momentum Burst</option><option value="EMA_RSI_PULLBACK_15M">EMA RSI</option><option value="AFTERNOON_CONTINUATION">Afternoon Continuation</option></select>
+<input type="search" placeholder="Search ID, symbol, reason" aria-label="Search signals" id="query"></div>
+<div id="content"></div>
+<footer class="between"><span>Local observer · IST · No order controls</span><div class="links"><a href="/today" download="daily-audit.json">Today’s audit ↓</a><a href="/status" download="paper-monitor.json">Full snapshot ↓</a></div></footer>
+</main>
+<script>
+"use strict";
+const $=s=>document.querySelector(s);
+const el=(tag,text,cls)=>{const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;return n};
+const money=v=>v==null?'—':v.toLocaleString("en-IN",{style:"currency",currency:"INR",maximumFractionDigits:2});
+const pct=v=>v==null?'—':v+'%';
+const time=t=>t?new Date(t).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'medium'}):'—';
+const names={MOMENTUM_BURST:'Momentum Burst',EMA_RSI_PULLBACK_15M:'EMA RSI',AFTERNOON_CONTINUATION:'Afternoon Continuation',current:'Current',trial:'Trial',both:'Both',trial_only:'Trial only',current_only:'Current only'};
+const title=s=>names[s]??s;
+let state={},view='Overview',failure=false;
+const labels=['current','trial'];
+const books=()=>labels.filter(k=>state[k]);
+function table(headers,rows,empty='No records in this window'){
+ if(!rows.length)return el('div',empty,'empty');
+ const box=el('div',null,'scroll'),t=el('table'),head=t.createTHead().insertRow(),body=t.createTBody();
+ for(const h of headers)head.append(el('th',h));
+ for(const row of rows){const tr=body.insertRow();for(const v of row){const td=tr.insertCell();if(v instanceof Node)td.append(v);else td.textContent=v??'—'}}
+ box.append(t);return box;
+}
+function panel(label,subtitle,...nodes){
+ const s=el('section'),h=el('header');h.append(el('h2',label));if(subtitle)h.append(el('p',subtitle));s.append(h,...nodes);return s;
+}
+function cards(items){
+ const wrap=el('div',null,'cards');
+ for(const [name,value,note] of items){const a=el('article');a.append(el('h3',name),el('strong',value??'—'),el('small',note??''));wrap.append(a)}
+ return wrap;
+}
+const dual=(...nodes)=>{const n=el('div',null,'two');n.append(...nodes);return n};
+const focusBooks=()=>books().filter(k=>!$('#account').value||$('#account').value===k);
+function filtered(){
+ return focusBooks().flatMap(k=>state[k].signals).filter(s=>(!$('#strategy').value||s.strategy===$('#strategy').value)&&
+ [s.id,s.symbol,s.code,s.reason,s.trade?.reason].join(' ').toLowerCase().includes($('#query').value.trim().toLowerCase())).sort((a,b)=>b.at.localeCompare(a.at));
+}
+function overview(root){
+ const c=state.current?.metrics,t=state.trial?.metrics;
+ root.append(cards([...labels.map(k=>{const a=state[k]?.metrics;return [title(k)+' · net',money(a?.net),a?a.closed+' closed · '+a.open+' open':'Ledger unavailable']}),
+ ['Trial − current',money(c&&t?Math.round((t.net-c.net)*100)/100:null),'Realized after costs'],['Account checks',state.alerts.length||'Clear',state.live?'Within market hours':'Outside market hours']]));
+ root.append(panel('Session activity','Today · counts begin at the comparison start on day one.',table(['Account','Evaluations','Signals','Entries','Open','Net','Last cycle'],books().map(k=>{
+ const b=state[k],m=state.daily?.[k];return [title(k),b.evaluated,b.signals.filter(s=>s.at.slice(0,10)===state.updated.slice(0,10)).length,m?.entries,b.metrics.open,money(m?.net),time(b.cycle)]}))));
+ const health=state.backend;
+ root.append(dual(panel('Execution checks','A connected feed can still have stale quotes.',table(['Service','Observed'],[
+ ['Current runner',flag(state.runner?.runner_running)],['Trial worker',state.worker?.state],['Broker session',flag(health?.session_valid)],['Feed connection',flag(health?.feed_connected)],['Subscriptions',health?.subscriptions],['Redis',health?.redis]])),
+ panel('Forward evidence','Review after at least 100 closed trades per account.',...labels.map(k=>{
+ const b=state[k]?.metrics,n=el('div',null,'pad'),bar=el('div',null,'bar'),v=el('span');
+ v.style.width=Math.min(100,b?.closed||0)+'%';bar.append(v);
+ n.append(el('h3',title(k)+' · '+(b?.closed??'—')+' / 100'),bar,el('small','Win rate '+pct(b?.win_pct)+' · Max drawdown '+money(b?.drawdown)));return n}))));
+ root.append(panel('Open risk','Initial premium risk excludes fees and gap losses.',table(['Account','Contract','Entry','Quantity','Stop','Initial risk','Premium used'],books().flatMap(k=>state[k].positions.filter(t=>t.open).map(t=>[title(k),t.symbol,money(t.buy),t.qty,money(t.stop),money(t.risk),money(t.premium)])),'No open positions in the available comparison records.')));
+}
+const flag=b=>b==null?'Unknown':b?'Online':'Offline';
+function traces(root){
+ const rows=filtered();
+ root.append(panel('Signal history','Expand a signal for its saved selection scores, risk decision, order fills and exit events.',el('div',rows.length+' matching signals','pad')));
+ for(const s of rows){
+ const t=s.trade,d=el('details'),h=el('summary',s.id+' · '+title(s.strategy)+' · '+s.direction);
+ d.dataset.key=s.id;h.append(el('small',time(s.at)+' · '+(t?(t.open?'Open':t.reason+' '+money(t.net)):s.code||s.status)));
+ d.append(h,el('p',s.reason||((s.symbol||'No contract recorded')+' · '+(s.expiry||'Expiry unavailable')),'pad'));
+ if(Object.keys(s.rejected).length)d.append(table(['Contract rejection','Count'],Object.entries(s.rejected)));
+ if(s.scores.length)d.append(table(['Strike','Type','LTP','Score','Spread','Delta','OI','Volume'],s.scores.map(c=>[c.strike,c.option_type,c.ltp,c.score,pct(c.spread_pct),c.delta,c.oi,c.volume])));
+ if(t){
+ d.append(table(['Position','Price','Source','Slippage','Time'],[['Entry',money(t.buy),t.entry_source,pct(t.entry_slip),time(t.entry)],['Exit',money(t.sell),t.exit_source,pct(t.exit_slip),time(t.exit)]]),
+ table(['Quantity','Initial stop','Target','Retry','Gross','Brokerage','Taxes & fees','Net'],[[t.qty,t.initial_stop,t.target,t.retry?'Yes':'No',money(t.gross),money(t.brokerage),money(t.tax),money(t.net)]]));
+ if(t.events.length)d.append(table(['Event','Time','Mark','From','To'],t.events.map(e=>[e.event,time(e.at),e.price,e.from,e.to])));
+ }else d.append(el('p','Stage '+(s.stage||'unrecorded')+' · Estimated spot outcome '+(s.shadow_r==null?'unavailable':s.shadow_r+'R')+' · '+(s.shadow_exit||'No replay yet'),'pad'));
+ const raw=el('details');raw.dataset.key=s.id+'-plan';raw.append(el('summary','Plan and sizing'),el('pre',JSON.stringify({plan:s.plan,sizing:t?.sizing},null,2)));d.append(raw);root.append(d);
+ }
+}
+function comparison(root){
+ const c=state.comparison;if(!c)return root.append(el('p','Both ledgers are required for pairing.'));
+ root.append(cards([['Shared entries',c.counts.both||0,'Matched by minute'],['Current only',c.counts.current_only||0,'Including trial rejections'],['Trial only',c.counts.trial_only||0,'Additional entries'],['Trial occupied',c.counts.trial_occupied||0,'Explicit position blocks']]));
+ const a=state.current.metrics,b=state.trial.metrics;
+ root.append(panel('Attribution','Trial minus current, paired by IST minute, direction and strategy. '+(c.counts.ambiguous||0)+' ambiguous groups excluded. Unclosed pairs are excluded from contributions.',
+ table(['Group','Net contribution'],Object.entries(c.attribution).map(([k,v])=>[title(k),money(v)]))),
+ panel('Drawdown','Each account follows its own sequence of closed trades.',table(['Metric','Current','Trial','Difference'],[['Max drawdown',money(a.drawdown),money(b.drawdown),money(b.drawdown-a.drawdown)],['Time underwater (min)',a.drawdown_minutes,b.drawdown_minutes,b.drawdown_minutes-a.drawdown_minutes]])),
+ panel('Matched opportunities','Missing signals and explicit rejections are shown separately.',table(['Time IST','Strategy','Group','Current','Trial','Net difference'],c.pairs.slice().reverse().map(p=>[p.at.replace('T',' '),title(p.strategy),title(p.group),p.current_reason||p.current,p.trial_reason||p.trial,money(p.difference)]))));
+}
+
+function analytics(root){
+ const rows=[['Closed trades','closed'],['Win rate','win_pct',pct],['Gross','gross',money],['Brokerage','brokerage',money],['Statutory charges','tax',money],['Net per trade','expectancy',money],['Profit factor','profit_factor'],['Mean net R','r'],['Mean minutes','minutes'],['Mean entry slippage','entry_slip',pct],['Mean exit slippage','exit_slip',pct],['Trades with sampled bids','sampled'],['Mean favorable move','mfe',money],['Mean adverse move','mae',money],['Mean net capture','capture',pct]];
+ root.append(panel('Execution quality','Closed trades only. Capture is net divided by the best positive bid excursion. It can be negative. Missing observations are excluded.',table(['Metric','Current','Trial'],rows.map(([n,key,fmt])=>[n,...labels.map(k=>{const v=state[k]?.metrics[key];return fmt?fmt(v):v})]))),
+ panel('Strategy performance','Profit factor is undefined without losing trades.',table(['Account','Strategy','Closed','Net','Expectancy','Profit factor','Drawdown'],books().flatMap(k=>Object.entries(state[k].by_strategy).map(([s,m])=>[title(k),title(s),m.closed,money(m.net),money(m.expectancy),m.profit_factor,money(m.drawdown)])))),
+ panel('Excursions','MFE and MAE use positive, uncrossed bids observed during the position. Missing ticks can understate both.',table(['Position','Contract','Ticks','MFE','MAE','Capture','Net R','Hold (min)','First bid','Last bid'],books().flatMap(k=>state[k].positions.slice().reverse().map(t=>[t.id,t.symbol,t.ticks,money(t.mfe),money(t.mae),pct(t.capture),t.r,t.minutes,time(t.first_tick),time(t.last_tick)])))),
+ panel('Missed opportunities','After-close spot replay estimates net R using the research cost model. Option execution and displaced trades are uncertain.',table(['Book','Strategy','Rule','Skipped','Evaluated','Positive','Mean R'],books().flatMap(k=>state[k].missed.map(m=>[title(k),title(m.strategy),m.code,m.skipped,m.evaluated,m.positive,m.mean_r])),'No skipped signals recorded.')));
+}
+function research(root){
+ root.append(panel('Research checkpoints','Exploratory thresholds only. No setting or strategy is changed when a threshold is reached.',
+ table(['Account','Closed / 100','Net per trade > ₹0','Profit factor > 1.30','Drawdown < 10%','Profitable months','Retry trades','Retry net'],books().map(k=>{
+ const m=state[k].metrics;const months=Object.values(m.months||{});return [title(k),m.closed+' / 100',money(m.expectancy),m.profit_factor,pct(m.drawdown_pct),months.filter(v=>v>0).length+' / '+months.length,m.retry_count,money(m.retry_net)]}))));
+ root.append(panel('Contract sensitivity','Research only · No changes to the selector or risk limits.',el('div','Each saved candidate is repriced after 30 minutes with unchanged implied volatility and an index move of one initial stop distance in each direction. The model treats LTP as the mid, estimates spread, slippage and fees for one lot, and holds to the horizon. Break-even is the favorable probability required for that two-outcome model. No probability or return is predicted.','pad')));
+ const rows=filtered().filter(s=>s.cases.length);
+ if(!rows.length)root.append(el('div','Waiting for an entry with scored alternatives and an index stop.','empty'));
+ for(const s of rows)root.append(panel(s.id+' · '+title(s.strategy),time(s.at)+' · '+s.symbol+' · ±'+s.cases[0].move+' index points',
+ table(['Strike','Delta','Gamma','30m decay','Spread','OI','Volume','Favorable net','Adverse net','Break-even'],s.cases.map(c=>[c.strike+' '+c.kind,c.delta,c.gamma,money(c.decay),pct(c.spread),c.oi,c.volume,money(c.up),money(c.down),pct(c.even_pct)]))));
+}
+function system(root){
+ const market=state.market;
+ root.append(panel('Option coverage','Expected universe around the latest available spot or close. A contract in the master does not prove a live subscription. Quote checks run during weekday market hours.',
+ table(['Index','Master','Expiries','Lot sizes','Quote checks passed','No tick','Stale','Crossed','One-sided','Wide'],Object.entries(state.chain||{}).map(([k,v])=>[k,v.contracts+' / 84',v.expiries.join(' · '),v.lots.join(', '),v.usable,...['no_tick','stale','crossed','one_sided','wide_spread'].map(q=>state.live?v.quotes[q]:null)]))),
+ panel('Candle integrity','Gaps count completed minutes from 09:15 IST. Closed sessions use cached data.',table(['Instrument','Status','Cached','Missing today','Duplicate','Invalid OHLC','Latest'],Object.entries(market?.candles||{}).map(([k,v])=>[k,v.status,v.candles,state.chain?.[k]?.gaps,v.duplicates,v.invalid_ohlc?.length,time(v.newest)]))),
+ panel('Decision gates today','Includes session checks and strategy gate changes. Counts can differ from signal totals.',table(['Account','Stage','Code','Count'],books().flatMap(k=>state[k].gates.map(g=>[title(k),g.stage,g.code,g.count])))),
+ panel('Account configuration','Saved settings from each isolated book.',table(['Setting','Current','Trial'],Object.keys(state.current?.profile||state.trial?.profile||{}).map(key=>[key.replaceAll('_',' '),...labels.map(k=>state[k]?.profile[key]?.toString())]))),
+ panel('Recent health changes','Local alerts only. The monitor retries reads without restarting trading services.',table(['From','Last seen','Observation'],(state.incidents||[]).slice().reverse().map(i=>[time(i.at),time(i.until||i.at),i.alerts.join(' · ')||'No active alerts']))));
+}
+function reports(root){
+ root.append(panel('Daily audits','Saved locally on weekdays from 15:40 IST while the observer runs. Sessions with no activity may include holidays.',
+ table(['Date','JSON audit'],(state.reports||[]).map(day=>{const a=el('a','Download ↓','neutral');a.href='/report/'+encodeURIComponent(day);return [day,a]}),'No completed weekday reports yet. Use today’s audit below for a partial snapshot.')));
+}
+const pages={'Overview':overview,'Signal history':traces,'Comparison':comparison,'Analytics':analytics,'Research':research,'System':system,'Reports':reports};
+function render(){
+ const root=$('#content'),open=new Set([...root.querySelectorAll('details[open]')].map(d=>d.dataset.key));
+ root.replaceChildren();$('#filters').style.display=['Signal history','Research'].includes(view)?'flex':'none';
+ for(const b of $('.tabs').children)b.setAttribute('aria-pressed',String(b.textContent===view));
+ if(state.updated&&books().length)pages[view](root);else root.append(el('p','Waiting for ledger data.'));
+ for(const d of root.querySelectorAll('details'))if(open.has(d.dataset.key))d.open=true;
+}
+for(const k of Object.keys(pages)){const b=el('button',k);b.onclick=()=>{view=k;render()};$('.tabs').append(b)}
+for(const id of ['#strategy','#query','#account'])$(id).oninput=render;
+function health(){
+ const stale=failure||!state.updated||Date.now()-Date.parse(state.updated)>90000;
+ $('#clock').className=stale?'stale':'';
+ $('#clock').textContent=(stale?'Stale · ':'Updated · ')+time(state.updated)+' IST';
+ $('#banner').textContent=[...(stale?['No fresh snapshot. Values may be outdated.']:[]),...(state.alerts||[])].join('  •  ');
+}
+async function refresh(){
+ if($('#refresh').disabled)return;
+ $('#refresh').disabled=true;
+ try{
+ const r=await fetch('/status',{cache:'no-store',signal:AbortSignal.timeout(5500)});if(!r.ok)throw Error();
+ state=await r.json();failure=false;
+ $('#since').textContent='NIFTY options · Since '+time(state.since)+' IST';
+ render();
+ }catch{failure=true}
+ finally{health();$('#refresh').disabled=false}
+}
+render();refresh();setInterval(refresh,15000);setInterval(health,5000);
+</script></body></html>

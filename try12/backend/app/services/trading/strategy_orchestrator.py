@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 from app.services.trading.regime_persistence import RegimeState, regime_persistence
 from app.services.trading.regime_rules import get_regime_rule
-from app.strategies.names import ALL_STRATEGY_NAMES
+from app.strategies.names import ALL_STRATEGY_NAMES, EXPERIMENTS
 from app.runtime.context import ctx, now_utc, params
 from app.services.trading.no_trade import ReasonCode
 
@@ -176,14 +176,14 @@ class StrategyOrchestrator:
         """Final flags over the 12 canonical names only.
 
         A strategy missing from *regime_flags* is disabled (R3.6); a
-        user-disabled strategy stays disabled in every regime (R3.7). The user
-        default stays True so a fresh strategy_flags JSON disables nothing.
+        user-disabled strategy stays disabled in every regime (R3.7).
+        Historical replays without explicit experimentation keep their old universe.
         The result is remembered for ``is_strategy_enabled``.
         """
         in_transition = self._current_regime.get(underlying) == "REGIME_TRANSITION"
         state: dict[str, tuple[bool, str]] = {}
         for name in ALL_STRATEGY_NAMES:
-            if not user_flags.get(name, True):
+            if not user_flags.get(name, name not in EXPERIMENTS):
                 state[name] = (False, REASON_USER_DISABLED)
             elif not regime_flags.get(name, False):
                 state[name] = (False, REASON_TRANSITION_COOLDOWN if in_transition

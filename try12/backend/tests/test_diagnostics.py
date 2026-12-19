@@ -101,14 +101,55 @@ def test_section2_snapshot_state_yields_regime_blocks_all_and_capital_below_lot_
     assert "804.75" in cap["detail"] and "15" in cap["detail"]
 
 
-def test_no_premium_makes_capital_blocker_a_warning():
+def test_missing_premium_is_a_quote_warning_only_in_session():
     s = healthy(at(10, 0))
     u = s["underlyings"][0]
     u.pop("lot_cost")
     u["lot_cost_unavailable"] = True
-    b = [x for x in derive_blockers(s) if x["code"] == "CAPITAL_BELOW_LOT_COST"]
+    b = derive_blockers(s)
     assert len(b) == 1 and b[0]["severity"] == "warning"
+    assert b[0]["code"] == "LOT_COST_UNAVAILABLE"
     assert b[0]["detail"] == "no live ATM premium available to compute lot cost"
+    s["now_ist"] = at(10, 0, ymd=(2026, 10, 10))
+    assert codes(derive_blockers(s)) == ["MARKET_CLOSED"]
+
+
+def test_lot_cost_probe_uses_selected_week_not_tomorrows_expiry(
+        runtime_ctx, sqlite_db, fake_redis, monkeypatch):
+    from unittest.mock import AsyncMock
+    from app.api.routes import trading
+    from app.db.models.instrument import Instrument
+    from app.services.cache.redis_client import redis_cache
+    from app.services.market_data import prev_session
+    from tests.helpers import run
+
+    class Monday(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return at(10, 0).astimezone(tz)
+
+    async def seed():
+        async with sqlite_db() as db:
+            await db.run_sync(lambda s: Instrument.__table__.create(s.connection()))
+            for day, premium in [(6, 50), (13, 400)]:
+                db.add(Instrument(token=str(day), symbol=f"NIFTY{day}OCT26", name="NIFTY",
+                                  expiry=at(10, 0).date().replace(day=day), strike=23000,
+                                  option_type="CE", instrument_type="OPTIDX", lot_size=65))
+                fake_redis.put_tick(str(day), premium)
+            await db.commit()
+
+    run(seed())
+    fake_redis.put_tick(settings.NIFTY_TOKEN, 23000)
+    redis = AsyncMock()
+    redis.get.return_value = None
+    monkeypatch.setattr(redis_cache, "_r", lambda: redis)
+    monkeypatch.setattr(trading, "datetime", Monday)
+    monkeypatch.setattr(prev_session, "prev_session_snapshot", AsyncMock(return_value=None))
+    monkeypatch.setattr(trading.mode_manager, "get_capital_summary",
+                        AsyncMock(return_value={"available_capital": 21000}))
+    body = run(trading.get_signal_diagnostics())
+    costs = [b for b in body.blockers if b.code == "CAPITAL_BELOW_LOT_COST"]
+    assert len(costs) == 1 and "26,000" in costs[0].message, body.blockers
 
 
 def test_db_unavailable_runner_stopped_study_phase_caps_and_breaker():

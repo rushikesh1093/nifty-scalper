@@ -2,7 +2,7 @@
 import { useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { selectOption } from "@/lib/tradingApi";
-import { useMarketField, useMarketStore, selectTick } from "@/lib/store";
+import { useSpotQuote } from "@/hooks/useSpotQuote";
 import { cn, formatNumber, formatPrice } from "@/lib/utils";
 import { Badge } from "@/components/ui/Badge";
 import { ErrorState } from "@/components/ui/ErrorState";
@@ -17,19 +17,13 @@ const fixed = (v: unknown, d: number, suffix = "") => { const x = num(v); return
 
 function Candidate({ o, primary, rank }: { o: OptionCandidate; primary: boolean; rank: number }) {
   const score = num(o.score) ?? 0;
-  const spread = num(o.spread_pct) ?? 0;
+
   const delta = num(o.delta);
-  const checks = [
-    { label: "Spread ≤ 2%", ok: spread <= 2 },
-    { label: "OI ≥ 1L", ok: (num(o.oi) ?? 0) >= 100_000 },
-    { label: "Vol ≥ 5k", ok: (num(o.volume) ?? 0) >= 5_000 },
-    { label: "LTP 15–600", ok: (num(o.ltp) ?? 0) >= 15 && (num(o.ltp) ?? 0) <= 600 },
-  ];
   return (
     <li className={cn("space-y-2 rounded-lg border p-3 text-table", primary ? "border-yellow/40 bg-yellow/5" : "border-border bg-surface-2")}>
       <div className="flex items-center justify-between">
         <div className="flex items-center gap-2">
-          {primary ? <Badge intent="warning">auto-select</Badge> : <span className="text-micro text-text-2">Alt {rank}</span>}
+          {primary ? <Badge intent="warning">Top score</Badge> : <span className="text-micro text-text-2">Alt {rank}</span>}
           <span className="font-mono font-bold text-text-1">{o.strike} {o.option_type}</span>
         </div>
         <div className="text-right">
@@ -42,11 +36,11 @@ function Candidate({ o, primary, rank }: { o: OptionCandidate; primary: boolean;
       <dl className="grid grid-cols-3 gap-x-3 gap-y-1">
         {[
           { label: "LTP", val: formatPrice(num(o.ltp)), cls: "text-text-1" },
-          { label: "Delta", val: fixed(delta, 3), cls: delta !== null && delta >= 0.35 && delta <= 0.5 ? "text-green" : "text-yellow" },
+          { label: "Delta", val: fixed(delta, 3), cls: "text-text-1" },
           { label: "IV", val: fixed(o.iv, 1, "%"), cls: "text-blue" },
           { label: "OI", val: formatNumber(num(o.oi)), cls: "text-text-1" },
           { label: "Vol", val: formatNumber(num(o.volume)), cls: "text-text-1" },
-          { label: "Spread", val: fixed(o.spread_pct, 1, "%"), cls: spread > 2 ? "text-red" : "text-green" },
+          { label: "Spread", val: fixed(o.spread_pct, 1, "%"), cls: "text-text-1" },
         ].map(({ label, val, cls }) => (
           <div key={label} className="flex gap-1">
             <dt className="text-text-2">{label}</dt>
@@ -54,27 +48,14 @@ function Candidate({ o, primary, rank }: { o: OptionCandidate; primary: boolean;
           </div>
         ))}
       </dl>
-      {primary && (
-        <ul className="flex flex-wrap gap-1 border-t border-border pt-2" aria-label="Liquidity checks">
-          {checks.map((c) => (
-            <li key={c.label}>
-              <Badge intent={c.ok ? "positive" : "negative"} strength="outline" caps={false}>
-                <span aria-hidden="true">{c.ok ? "✓" : "✗"}</span>
-                <span className="sr-only">{c.ok ? "pass:" : "fail:"}</span> {c.label}
-              </Badge>
-            </li>
-          ))}
-        </ul>
-      )}
     </li>
   );
 }
 
 export function OptionSelectorWidget() {
-  const underlying = useMarketField("selectedUnderlying");
-  const setUnderlying = useMarketField("setUnderlying");
-  const tick = useMarketStore(selectTick(SPOT_TOKEN[underlying]));
-  const spotLtp = num(tick?.ltp);
+  const [underlying, setUnderlying] = useState("NIFTY");
+  const { tick, fresh } = useSpotQuote(SPOT_TOKEN[underlying]);
+  const spotLtp = fresh ? num(tick?.ltp) : null;
   const [direction, setDirection] = useState<"BUY" | "SELL">("BUY");
 
   const preview = useMutation({
@@ -87,7 +68,7 @@ export function OptionSelectorWidget() {
     <div className="space-y-3">
       <div className="flex items-start justify-between gap-2">
         <p className="text-table text-text-2">
-          Strategies pick the option automatically when a signal fires. This previews that scoring; no trade is placed.
+          Generic contract scores only. Strategy preferences, sizing and risk checks can change the final selection.
         </p>
         <Badge intent="neutral">research only</Badge>
       </div>
@@ -144,7 +125,7 @@ export function OptionSelectorWidget() {
       >
         {preview.isPending ? "Scoring candidates…" : `Preview best ${optionType} for ${underlying}`}
       </button>
-      {!spotLtp && <p className="text-micro normal-case tracking-normal text-text-2">Needs a live spot tick from the feed.</p>}
+      {!spotLtp && <p className="text-micro normal-case tracking-normal text-text-2">Preview requires a recent spot quote during market hours.</p>}
 
       {preview.isError && <ErrorState error={preview.error} onRetry={() => preview.mutate()} title="Preview failed" />}
 
@@ -152,7 +133,7 @@ export function OptionSelectorWidget() {
         <p className="text-table text-text-2">The selector returned no candidates.</p>
       )}
       {results.length > 0 && (
-        <ul className="space-y-2" aria-label={`${underlying} ${direction === "BUY" ? "up" : "down"} signal would select`}>
+        <ul className="space-y-2" aria-label={`${underlying} ${direction === "BUY" ? "up" : "down"} preview`}>
           {results.map((o, i) => <Candidate key={o.token} o={o} primary={i === 0} rank={i + 1} />)}
         </ul>
       )}

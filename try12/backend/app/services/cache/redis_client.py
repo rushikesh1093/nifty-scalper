@@ -123,6 +123,29 @@ class RedisCache:
         pipe.expire(key, TTL_OHLC)
         await pipe.execute()
 
+    async def merge_option_history(self, token: str, history: list[dict]):
+        """Optimistic Redis transaction for option charts only. Keep concurrent live bars."""
+        from redis.exceptions import WatchError
+        from app.services.market_data.levels import merge_dedup_by_timestamp
+        key = f"ohlc:{token}:ONE_MINUTE"
+        async with self._r().pipeline() as pipe:
+            for attempt in range(4):
+                try:
+                    await pipe.watch(key)
+                    current = [json.loads(row) for row in await pipe.lrange(key, -500, -1)]
+                    merged = merge_dedup_by_timestamp(history, current)[-500:]
+                    if not merged:
+                        raise ValueError("No timestamped option candles")
+                    pipe.multi()
+                    pipe.delete(key)
+                    pipe.rpush(key, *(json.dumps(row) for row in merged))
+                    pipe.expire(key, TTL_OHLC)
+                    await pipe.execute()
+                    return
+                except WatchError:
+                    if attempt == 3:
+                        raise
+
     # ── Option chain ─────────────────────────────────────────────────────────
 
     async def set_option_chain(self, underlying: str, expiry: str, chain: dict):

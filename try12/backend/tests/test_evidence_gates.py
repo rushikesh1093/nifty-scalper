@@ -44,7 +44,7 @@ def test_supertrend_is_refused_by_research_evidence(runtime_ctx, sqlite_db):
 
 def test_auto_block_from_paper_evidence(runtime_ctx, sqlite_db, monkeypatch):
     from app.services.metrics import strategy_evidence
-    monkeypatch.setattr(strategy_evidence, "evaluate", lambda log: {
+    monkeypatch.setattr(strategy_evidence, "evaluate", lambda log, **kwargs: {
         "PIVOT_BOUNCE": {"status": "DISABLED_FOR_RESEARCH"},
         "ORB_BREAKOUT": {"status": "INSUFFICIENT_EVIDENCE"}})
     d = _refusal(sqlite_db, runtime_ctx, "PIVOT_BOUNCE")
@@ -97,6 +97,17 @@ def test_puts_only_refuses_calls_for_the_listed_strategies(runtime_ctx, sqlite_d
     assert _refusal_dir(sqlite_db, runtime_ctx, "EMA_RSI_PULLBACK_15M", Direction.BUY) is None
     assert _refusal_dir(sqlite_db, runtime_ctx, "ORB_BREAKOUT", Direction.BUY,
                         pe_only_strategies=()) is None
+
+
+def test_capital_summary_reports_the_effective_option_limit(runtime_ctx, sqlite_db):
+    from app.services.trading.mode_manager import mode_manager
+    from tests.helpers import seed_config, with_cfg
+
+    run(seed_config(sqlite_db, max_trades_per_day=3))
+    configured = with_cfg(runtime_ctx, max_trades_per_day=3)
+    with using(with_params(configured, max_option_buys_per_day=2)):
+        summary = run(mode_manager.get_capital_summary())
+        assert summary["max_trades_per_day"] == risk_gate.daily_trade_cap(configured.cfg) == 2
 
 
 def test_daily_cap_is_the_lower_of_the_two(runtime_ctx):

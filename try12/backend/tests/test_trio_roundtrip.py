@@ -1,0 +1,159 @@
+"""Exercise both paper books without writing to either running account."""
+
+import sqlite3
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timedelta
+
+import pytest
+
+from app.core.paper_budget import budget_columns, budget_params
+from app.db.models.paper_trade import PaperPosition, StrategySignal
+from app.db.models.risk import NoTradeDecision
+from app.runtime.context import using
+from app.runtime.live import FrozenUserFlags
+from app.services.trading.wiring import wire_signal_handlers
+from app.strategies.base import SignalBus
+from app.strategies.strategies import build_strategies
+from scripts.forward_trial import TRIO, Market, TrialEngine, pe, sr
+from tests.helpers import (
+    IST,
+    FakeInstruments,
+    make_test_context,
+    option_row,
+    run,
+    seed_config,
+)
+from tests.test_forward_pipeline import EMA, HISTORY, MOM, OPTIONS, _rows, load_market
+
+PM = "AFTERNOON_CONTINUATION"
+
+
+def afternoon(rc, extra):
+    # No option archive on this day. Replay real bars against controlled quotes.
+    at = (
+        datetime(2026, 9, 3, 13, 30, 2, tzinfo=IST)
+        if extra
+        else datetime(2026, 9, 7, 12, 30, 2, tzinfo=IST)
+    )
+    rc.clock.set(at)
+    with closing(sqlite3.connect(HISTORY.as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        bars = [
+            dict(r)
+            for r in db.execute(
+                """
+            SELECT ts AS timestamp, open, high, low, close, volume FROM candles
+            WHERE token='99926000' AND ts < ? ORDER BY ts DESC LIMIT 500
+        """,
+                (at.isoformat()[:16],),
+            )
+        ][::-1]
+    spot = bars[-1]["close"] - (2 if extra else 0)
+    rc.market.kv["ohlc:26000:ONE_MINUTE"] = bars
+    rc.market.put_tick("26000", spot)
+    rc.market.put_tick("26017", 15)
+    for offset in [0] if extra else range(-3, 4):
+        row = option_row(
+            round(spot / 50) * 50 + 50 * offset,
+            at.date() + timedelta(days=8),
+            kind="PE",
+        )
+        rc.instruments.rows.append(row)
+        px = 105 if extra else 85
+        rc.market.put_tick(
+            row.token,
+            px,
+            bid=px - 0.05,
+            ask=px + 0.05,
+            oi=500000,
+            volume=200000,
+            age_s=2,
+        )
+
+
+@pytest.mark.parametrize("trial", [False, True], ids=["current", "trial"])
+@pytest.mark.parametrize(
+    "name,stamp",
+    [
+        (MOM, "2026-10-14T13:00"),
+        (EMA, "2026-10-16T10:00"),
+        (PM, None),
+        (PM, "retry"),
+    ],
+)
+def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, trial, name, stamp):
+    if not HISTORY.is_file() or not OPTIONS.is_file():
+        pytest.skip("Local archives unavailable")
+    engine = TrialEngine() if trial else pe.paper_engine
+    monkeypatch.setattr(pe, "paper_engine", engine)
+    monkeypatch.setattr(sr, "paper_engine", engine)
+    monkeypatch.setattr(SignalBus, "_handlers", [])
+    wire_signal_handlers()
+    runner = sr.strategy_runner
+    strategies = build_strategies("NIFTY")
+    monkeypatch.setattr(runner, "_strategies", {"NIFTY": strategies})
+    flags = {s.name: s.name in TRIO for s in strategies}
+    p = replace(budget_params(80000, pair_confirmation=True), forward_trio=True)
+    assert not p.validate()
+    run(seed_config(sqlite_db, strategy_flags=flags, **budget_columns(80000)))
+    feed = runtime_ctx.market
+    rc = make_test_context(
+        clock=runtime_ctx.clock,
+        market=feed,
+        sessions=sqlite_db,
+        user_flags=FrozenUserFlags(flags),
+        params=p,
+        instruments=FakeInstruments([]),
+    )
+    extra = stamp == "retry"
+    if stamp and not extra:
+        load_market(rc, stamp)
+    else:
+        afternoon(rc, extra)
+    if trial:
+        rc = replace(rc, market=Market(feed))
+    with using(rc):
+        run(runner.run_cycle("NIFTY"))
+        signals = run(_rows(rc, StrategySignal))
+        blocked = [
+            (d.code, d.reason)
+            for d in run(_rows(rc, NoTradeDecision))
+            if d.code != "STRATEGY_USER_DISABLED"
+        ]
+        assert len(signals) == 1 and signals[0].strategy_name == name, blocked
+        positions = run(_rows(rc, PaperPosition))
+        if extra and not trial:
+            assert not positions and any(
+                code == "SIZED_TO_ZERO" for code, _ in blocked
+            ), blocked
+            return
+        assert len(positions) == 1, (signals[0].skip_reason, blocked)
+        pos = positions[0]
+        assert bool(pos.entry_indicators.get("trial_retry")) == extra
+        assert (
+            pos.signal_id == signals[0].id and pos.token == signals[0].suggested_token
+        )
+        assert pos.entry_fill_source == "ASK" and pos.is_open and pos.lots == 1
+        assert pos.trade_amount_used <= 32000
+        rc.clock.advance(seconds=10)
+        plan = pos.exit_plan
+        feed.put_tick("26000", plan["spot_target"] or plan["spot_stop"])
+        px = pos.actual_entry + (4 if plan["spot_target"] else -1)
+        feed.put_tick(pos.token, px, bid=px - 0.05, ask=px + 0.05)
+        run(engine.monitor_once())
+        (closed,) = run(_rows(rc, PaperPosition))
+        assert not closed.is_open and closed.exit_fill_source == "BID"
+        assert closed.brokerage == 40 and closed.statutory_charges > 0
+        assert closed.net_pnl == round(
+            closed.gross_pnl - 40 - closed.statutory_charges, 2
+        )
+        assert runner.find_strategy("NIFTY", name).open_positions == 0
+        print(
+            name,
+            trial,
+            pos.symbol,
+            pos.actual_entry,
+            closed.exit_reason,
+            closed.net_pnl,
+        )

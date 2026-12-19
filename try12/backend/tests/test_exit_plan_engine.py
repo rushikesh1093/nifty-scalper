@@ -24,6 +24,18 @@ def plan(**kw) -> dict:
     return ExitPlan(**base).to_dict()
 
 
+@pytest.mark.parametrize("sign,side", [(1, "BUY"), (-1, "SELL")])
+def test_entry_rechecks_structural_levels_and_anchors_breakeven(sign, side):
+    original = ExitPlan(strategy="TEST", side=side, spot_entry=100, spot_stop=100-10*sign,
+                        spot_target=100+20*sign, breakeven_trigger=100+10*sign)
+    for price in (original.spot_stop, original.spot_target, original.breakeven_trigger, float("nan")):
+        assert original.at_fill(price) is None
+    filled = original.at_fill(100+2*sign)
+    assert filled.spot_stop == original.spot_stop
+    assert xp.move_stop_to_entry(filled).spot_stop == 100+2*sign
+    assert original.spot_entry == 100 and original.spot_stop == 100-10*sign
+
+
 def _open(Session, runtime_ctx, *, lots=1, **kw):
     fields = dict(strategy_name="VWAP_EMA_PULLBACK", exit_plan=plan(),
                   entry_time=runtime_ctx.clock.now_utc(), initial_risk=15.0, r_source="ENTRY")
@@ -52,6 +64,10 @@ def test_tick_action_priority_and_validation():
     assert xp.tick_action(p, 22031.0, 1) == xp.TARGET
     assert xp.tick_action(p, 22016.0, 1) == xp.T1_PARTIAL
     assert xp.tick_action(p, 22005.0, 11) == xp.TIME_EXIT
+    assert xp.tick_action(p, 22016.0, 10) == xp.TIME_EXIT
+    p.exit_at = "14:45"
+    p.breakeven_trigger = 22010.0
+    assert xp.tick_action(p, 22011.0, 1, dtime(14, 45)) == xp.SESSION_EXIT
     assert xp.tick_action(p, None, 1) is None                    # no spot: premium stop only
     assert ExitPlan.from_dict(plan(spot_stop=22010.0)).validate()  # stop on the wrong side
     short = ExitPlan.from_dict(plan(side="SELL", spot_stop=22010.0, spot_t1=21985.0))
@@ -79,6 +95,21 @@ def test_single_lot_t1_skips_the_partial_but_still_moves_the_stop(runtime_ctx, s
     pos = _tick(fake_redis, sqlite_db, pid, 112.0, 22016.0)
     assert pos.is_open and pos.partial_skipped and not pos.partial_closed
     assert pos.stop_loss == 100.0 and ExitPlan.from_dict(pos.exit_plan).t1_done
+
+
+def test_delayed_partial_cannot_change_a_closed_position(runtime_ctx, sqlite_db, fake_redis):
+    run(seed_config(sqlite_db))
+    pid = _open(sqlite_db, runtime_ctx, lots=2)
+    snapshot = run(get_position(sqlite_db, pid))
+    closed = _tick(fake_redis, sqlite_db, pid, 95.0, 21990.0)
+    assert not closed.is_open
+    assert not run(paper_engine._partial_close(snapshot, 112.0))
+    run(paper_engine._plan_stop_to_entry(snapshot, ExitPlan.from_dict(snapshot.exit_plan),
+                                         112.0, xp.T1_PARTIAL))
+    final = run(get_position(sqlite_db, pid))
+    assert not final.partial_closed and final.quantity == 130
+    assert final.net_pnl == closed.net_pnl and final.brokerage == closed.brokerage
+    assert final.exit_plan == closed.exit_plan and final.stop_loss == closed.stop_loss
 
 
 def test_spot_stop_closes_before_the_premium_stop(runtime_ctx, sqlite_db, fake_redis):
@@ -240,3 +271,22 @@ def test_premium_point_target_still_fills_at_its_limit(runtime_ctx, sqlite_db, f
     run(paper_engine._check_position(run(get_position(sqlite_db, pid)), dtime(11, 0), dtime(15, 15)))
     pos = run(get_position(sqlite_db, pid))
     assert not pos.is_open and pos.exit_fill_source == "TRIGGER_SLIPPED"
+
+
+def test_momentum_premium_protection(runtime_ctx, sqlite_db, fake_redis):
+    from app.runtime.context import using
+    from tests.helpers import with_params
+    run(seed_config(sqlite_db))
+    name = "MOMENTUM_BURST"
+    pid = _open(sqlite_db, runtime_ctx, strategy_name=name, actual_entry=173.5,
+                initial_stop_loss=155.6, stop_loss=155.6, initial_risk=17.9,
+                exit_plan=plan(strategy=name, spot_t1=None, spot_target=22050, spot_stop=21980))
+    with using(with_params(runtime_ctx, forward_trio=True)):
+        def tick(price):
+            return _tick(fake_redis, sqlite_db, pid, price, 22005)
+        assert tick(191.39).stop_loss == 155.6
+        protected = tick(191.40)
+        assert protected.stop_loss == protected.trailing_sl == 173.5
+        assert protected.exit_plan["spot_stop"] == 21980
+        assert tick(195).initial_stop_loss == 155.6
+        assert not tick(173.5).is_open

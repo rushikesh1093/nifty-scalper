@@ -170,6 +170,17 @@ def test_sizing_codes_are_reachable(day, sqlite_db):
     assert d.code.value == "COSTS_EXCEED_EDGE" and d.context["cost"] > d.context["edge"] * 0.33
 
 
+def test_sizing_checks_the_actual_fixed_premium_target(day, sqlite_db):
+    signal = make_signal()
+    signal.exit_plan = {"spot_entry": 22000, "spot_stop": 21999, "premium_target_pts": 8.0}
+    rejected = _phase2(sqlite_db, fake_candidate(ltp=120.0), signal=signal)
+    assert rejected.code.value == "RR_INSUFFICIENT"
+    assert rejected.context["rr"] < day.params.current().min_rr
+    approved = _phase2(sqlite_db, fake_candidate(ltp=50.0), signal=signal)
+    assert approved.allowed and not approved.context["target_stretched"]
+    assert approved.context["target"] == pytest.approx(approved.sizing.expected_entry_fill + 8.0)
+
+
 def test_sizing_uses_the_fill_and_the_lot_size(day, sqlite_db):
     quoted = fake_candidate(ltp=100.0, lot_size=50, bid=99.5, ask=100.5, tick_age_s=2.0)
     d = _phase2(sqlite_db, quoted, base=20_000.0, mult=1.0)
@@ -324,3 +335,15 @@ def test_an_unexpected_insert_error_in_handle_signal_leaves_no_row(day, sqlite_d
     assert _positions(sqlite_db) == []
     codes = [r.code for r in _decisions(sqlite_db, include_degradation=True)]
     assert "UNEXPECTED_ENTRY_ERROR" in codes
+
+
+def test_trio_first_only_and_smaller_risk(day, sqlite_db):
+    name = "AFTERNOON_CONTINUATION"
+    with using(with_params(day, forward_trio=True, max_option_buys_per_day=2)):
+        assert risk_gate.daily_trade_cap(day.cfg, name) == 1
+        assert risk_gate.daily_trade_cap(day.cfg, "MOMENTUM_BURST") == 2
+        signal = make_signal(strategy=name, sl_pct=.20, target_pct=.40)
+        assert _phase2(sqlite_db, fake_candidate(ltp=70), signal=signal).allowed
+        d = _phase2(sqlite_db, fake_candidate(ltp=95), signal=signal)
+        assert not d.allowed and d.context["max_risk_rupees"] == 1200
+        assert d.sizing.reject is not None

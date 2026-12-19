@@ -14,7 +14,7 @@ export const reloginBroker      = () => http.post("/auth/refresh").then(r => r.d
 
 // ── Market ────────────────────────────────────────────────────────────────────
 export const getTick = (token: string) =>
-  http.get<Tick>(`/market/tick/${token}`).then(r => r.data);
+  http.get<Tick | null>(`/market/tick/${token}`, { params: { optional: true } }).then(r => r.data);
 
 export const getBulkLTP = (tokens: string[]) =>
   http.post<{ data: Record<string, number | null> }>("/market/ltp/bulk", { tokens }).then(r => r.data);

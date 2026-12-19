@@ -6,7 +6,7 @@ map, seed scripts, diagnostics and the trading API) imports from here, so a
 name that is not a member of ``StrategyName`` cannot be enabled, gated or
 reported.
 
-Eight strategies, each with its own entry AND exit rules (exit_plan.py):
+Original eight strategies retained for historical replays:
   VWAP_EMA_PULLBACK      3-min trend pullback to EMA 9/21 above/below VWAP
   ORB_BREAKOUT           5-min close beyond the 09:15-09:30 opening range
   SUPERTREND_EMA         1-min Supertrend flip + EMA 5/13 cross, ADX filter
@@ -28,6 +28,33 @@ class StrategyName(str, Enum):
     PIVOT_BOUNCE = "PIVOT_BOUNCE"
     MOMENTUM_BURST = "MOMENTUM_BURST"
     CPR_VWAP = "CPR_VWAP"
+    FAILED_GAP_DOWN = "FAILED_GAP_DOWN"
+    AFTERNOON_CONTINUATION = "AFTERNOON_CONTINUATION"
+    LOWER_HIGH = "LOWER_HIGH"
+    PRIOR_CLOSE_LOSS = "PRIOR_CLOSE_LOSS"
 
 
 ALL_STRATEGY_NAMES: tuple[str, ...] = tuple(s.value for s in StrategyName)
+
+# Stored flags and historical reports use immutable strategy identifiers.
+# Never transfer a retired strategy's permission to a different rule.
+PAPER_REPLACEMENTS = {
+    StrategyName.SUPERTREND_EMA.value: StrategyName.FAILED_GAP_DOWN.value,
+    StrategyName.ORB_BREAKOUT.value: StrategyName.AFTERNOON_CONTINUATION.value,
+    StrategyName.VWAP_EMA_PULLBACK.value: StrategyName.LOWER_HIGH.value,
+    StrategyName.PIVOT_BOUNCE.value: StrategyName.PRIOR_CLOSE_LOSS.value,
+}
+EXPERIMENTS = frozenset(PAPER_REPLACEMENTS.values())
+ORIGINAL_NAMES = tuple(n for n in ALL_STRATEGY_NAMES if n not in EXPERIMENTS)
+PAPER_NAMES = tuple(PAPER_REPLACEMENTS.get(n, n) for n in ORIGINAL_NAMES)
+
+
+def paper_flags(saved: dict | None) -> dict[str, bool]:
+    saved = saved or {}
+    return {name: saved.get(name, name not in EXPERIMENTS) is True for name in PAPER_NAMES}
+
+
+def paper_runtime_flags(saved: dict | None) -> dict[str, bool]:
+    # A snapshot can also be replayed. Replays treat omitted original names as
+    # enabled, so record the retired rules as explicitly disabled.
+    return {**dict.fromkeys(PAPER_REPLACEMENTS, False), **paper_flags(saved)}

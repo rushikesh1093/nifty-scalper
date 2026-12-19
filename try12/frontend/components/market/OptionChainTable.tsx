@@ -162,7 +162,7 @@ export function OptionChainTable() {
       actions={
         chain && (
           <div className="flex items-center gap-3 font-mono text-table text-text-2">
-            <span>Spot <PriceText value={chain.underlying_ltp} className="font-semibold text-text-1" /></span>
+            <span>Spot <PriceText value={chain.underlying_ltp > 0 ? chain.underlying_ltp : null} className="font-semibold text-text-1" /></span>
             {chain.pcr != null && (
               <span>PCR <span className={cn("font-semibold", chain.pcr > 1 ? "text-green" : "text-red")}>{chain.pcr.toFixed(3)}</span></span>
             )}

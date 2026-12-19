@@ -251,6 +251,48 @@ def test_spot_seed_asks_angelone_for_the_999_index_token(monkeypatch):
 
 # ── watchlist: the two nearest expiries ──────────────────────────────────────
 
+@pytest.mark.parametrize("age_days, expires_in, usable", [(0, 2, True), (1, 2, False), (0, -1, False)])
+def test_download_failure_requires_current_active_contracts(
+        sqlite_db, runtime_ctx, monkeypatch, age_days, expires_in, usable):
+    import httpx
+    import app.services.market_data.market_manager as mm
+    from app.db.models.instrument import Instrument, InstrumentType
+
+    async def unavailable(db):
+        raise httpx.ReadError("instrument download interrupted")
+
+    monkeypatch.setattr(mm, "sync_instruments", unavailable)
+
+    async def refresh():
+        async with sqlite_db() as db:
+            connection = await db.connection()
+            await connection.run_sync(lambda conn: Instrument.__table__.create(conn, checkfirst=True))
+            db.add(Instrument(token="OPT", symbol="NIFTYCE", name="NIFTY", exchange="NFO",
+                              instrument_type=InstrumentType.OPTIDX,
+                              created_at=runtime_ctx.clock.now_utc() - timedelta(days=age_days),
+                              expiry=runtime_ctx.clock.trading_day() + timedelta(days=expires_in)))
+            await db.commit()
+            await mm.MarketManager()._refresh_instruments(db)
+
+    if usable:
+        run(refresh())
+    else:
+        with pytest.raises(httpx.ReadError):
+            run(refresh())
+
+
+def test_watchlist_uses_closed_spot_history_when_quotes_fail(monkeypatch):
+    import app.services.market_data.market_manager as mm
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setattr(mm.redis_cache, "get_ltp", AsyncMock(return_value=None))
+    monkeypatch.setattr(mm.angel_client, "get_ltp", AsyncMock(side_effect=TimeoutError))
+    candles = [{"timestamp": "2026-10-23 15:29:00", "close": 25400},
+               {"timestamp": "2026-10-24 11:00:00", "close": 26000}]
+    monkeypatch.setattr(mm.redis_cache, "get_candles", AsyncMock(return_value=candles))
+    assert run(mm.MarketManager()._get_spot_ltp("NIFTY")) == 25400
+
+
 def test_watchlist_subscribes_the_two_nearest_expiries(monkeypatch):
     import app.services.market_data.market_manager as mm
     from datetime import date
@@ -349,14 +391,37 @@ def test_spot_and_futures_are_seeded_before_the_option_watchlist():
 
 # ── REST history in the feed's units; no still-forming minute ────────────────
 
+@pytest.mark.parametrize(("instant", "expected"), [
+    ("2026-12-13T01:00", "2026-12-11 15:29"),
+    ("2026-12-14T09:15", "2026-12-11 15:29"),
+    ("2026-12-14T09:16", "2026-12-14 09:15"),
+    ("2026-12-14T18:00", "2026-12-14 15:29"),
+])
+def test_history_ends_at_the_latest_closed_market_minute(instant, expected):
+    from datetime import datetime
+    from app.services.market_data.market_manager import _history_end
+    from app.services.market_data.timestamps import IST
+
+    end = _history_end(datetime.fromisoformat(instant).replace(tzinfo=IST))
+    assert end.strftime("%Y-%m-%d %H:%M") == expected
+
+
 def test_rest_futures_volume_is_scaled_to_feed_units_and_the_open_minute_dropped(monkeypatch):
     from datetime import datetime, timedelta, timezone
     import app.services.market_data.market_manager as mm
-    now = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     ist = timezone(timedelta(hours=5, minutes=30))
+    now = datetime(2026, 10, 21, 10, 0, tzinfo=ist)
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    monkeypatch.setattr(mm, "datetime", Clock)
     rows = [{"timestamp": (now - timedelta(minutes=2)).astimezone(ist).isoformat(), "volume": 100},
             {"timestamp": (now - timedelta(minutes=1)).astimezone(ist).isoformat(), "volume": 150},
             {"timestamp": now.astimezone(ist).isoformat(), "volume": 20}]          # still forming
+    rows.append({"timestamp": now.replace(hour=9, minute=14), "volume": 50})
     m = mm.MarketManager()
 
     async def _lot(token):

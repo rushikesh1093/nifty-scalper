@@ -7,8 +7,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   return (
     <div className="min-h-screen flex flex-col bg-bg">
       <header>
-        <StatusBar />
         <NavBar />
+        <StatusBar />
       </header>
       <main id="main" tabIndex={-1} className="flex-1 overflow-auto focus:outline-none">
         {children}

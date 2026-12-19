@@ -144,7 +144,8 @@ def plan_sl_pct(actual_entry: float, sl_pct: float, exit_plan: Optional[dict],
 
 
 def entry_levels(actual_entry: float, sl_pct: float, target_pct: float,
-                 min_rr: float) -> tuple[float, float, float, bool]:
+                 min_rr: float, *, premium_target_pts: Optional[float] = None
+                 ) -> tuple[float, float, float, bool]:
     """(stop, target, realised_rr, target_stretched) on the fill price.
 
     The stop rounds DOWN and the target UP to the ₹0.05 tick, so rounding can
@@ -155,8 +156,11 @@ def entry_levels(actual_entry: float, sl_pct: float, target_pct: float,
     place a target is ever moved, and only after the gate has passed.
     """
     sl = floor_tick(actual_entry * (1.0 - sl_pct))
-    tgt = ceil_tick(actual_entry * (1.0 + target_pct))
     risk = actual_entry - sl
+    if premium_target_pts is not None:
+        tgt = ceil_tick(actual_entry + premium_target_pts)
+        return sl, tgt, (tgt - actual_entry) / risk if risk > 0 else 0.0, False
+    tgt = ceil_tick(actual_entry * (1.0 + target_pct))
     stretched = False
     if risk > 0:
         rr = (tgt - actual_entry) / risk

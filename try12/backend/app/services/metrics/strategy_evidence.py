@@ -13,9 +13,9 @@ Gates (app.research.walkforward.PromotionCriteria, same as the research):
 >= 100 trades on >= 60 sessions, net expectancy in R > 0 with the session
 bootstrap 95 % CI above 0, profit factor >= 1.2, still positive without the
 best session, max drawdown >= -25 R, >= half of the months positive.
-Statuses: INSUFFICIENT_EVIDENCE, DISABLED_FOR_RESEARCH (negative on enough
-trades, or a CI wholly below 0), PASSES_GATES. Nothing here switches a flag:
-the status is advice for the operator.
+Statuses: INSUFFICIENT_EVIDENCE, DISABLED_FOR_RESEARCH (nonpositive expectancy
+after the minimum trade count), PASSES_GATES. The risk gate consumes this
+status when automatic blocking is enabled.
 """
 from __future__ import annotations
 
@@ -35,6 +35,19 @@ RULE_SINCE: dict[str, date] = {
     "PIVOT_BOUNCE": date(2026, 11, 2),               # puts only
     "CPR_VWAP": date(2026, 11, 2),                   # added as a paper forward test, puts only
 }
+
+
+def paper_rule_since(params) -> dict[str, date]:
+    """Separate the December forward test from earlier paper entries and replays."""
+    dates = RULE_SINCE.copy()
+    if params.momentum_2r:
+        dates["MOMENTUM_BURST"] = date(2026, 12, 14)
+    if params.ema_rsi_morning_only:
+        dates["EMA_RSI_PULLBACK_15M"] = date(2026, 12, 14)
+    if getattr(params, "forward_trio", False):
+        for name in ("EMA_RSI_PULLBACK_15M", "MOMENTUM_BURST", "AFTERNOON_CONTINUATION"):
+            dates[name] = date(2026, 12, 18)
+    return dates
 
 
 def evaluate(log: Iterable[dict], criteria: PromotionCriteria = PromotionCriteria(),

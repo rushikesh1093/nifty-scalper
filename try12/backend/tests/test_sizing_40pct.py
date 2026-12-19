@@ -285,6 +285,23 @@ def test_two_signals_end_to_end_open_one_position(live40, monkeypatch):
     assert d.context["binding_clamp"] == "open_exposure_cap"
 
 
+def test_ranked_affordable_contract_can_open_below_its_session_open(live40, monkeypatch):
+    from dataclasses import replace
+    from tests.helpers import selection_result
+
+    expensive = fake_candidate(ltp=100, bid=99.90, ask=99.95, tick_age_s=1)
+    affordable = fake_candidate(ltp=90, bid=89.90, ask=89.95, token="OPT2",
+                                tick_age_s=1, tick_open=130)
+
+    async def ranked(**kwargs):
+        return replace(selection_result(expensive), ranked=[expensive, affordable])
+
+    monkeypatch.setattr(option_selector, "select", ranked)
+    assert run(paper_engine.handle_signal(make_signal(atr=7.6)))
+    (position,) = _rows(live40, PaperPosition)
+    assert position.token == "OPT2" and position.lots == 1
+
+
 # ── the pre-trade guards do not refuse every realistic 40% entry ─────────────
 
 @pytest.mark.parametrize("fill", [60.0, 92.0])

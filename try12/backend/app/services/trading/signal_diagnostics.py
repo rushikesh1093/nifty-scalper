@@ -133,17 +133,16 @@ def derive_blockers(state: dict) -> list[dict]:
                                f"{name} is in a post-transition regime cooldown.", underlying=name))
 
         lot_cost = u.get("lot_cost")
-        if lot_cost is not None and available is not None:
+        if in_window and lot_cost is not None and available is not None:
             if available < lot_cost:
                 blockers.append(_b(
                     "CAPITAL_BELOW_LOT_COST", "blocking",
                     f"Available capital {available:,.0f} is below the {lot_cost:,.0f} needed for 1 {name} lot.",
                     underlying=name,
-                    detail=f"Observed ATM premium {u.get('atm_premium')} x lot size {u.get('lot_size')}. "
-                           "Increase capital or trade the cheaper underlying.",
+                    detail=f"Observed ATM premium {u.get('atm_premium')} x lot size {u.get('lot_size')}.",
                 ))
-        elif u.get("lot_cost_unavailable"):
-            blockers.append(_b("CAPITAL_BELOW_LOT_COST", "warning",
+        elif in_window and u.get("lot_cost_unavailable"):
+            blockers.append(_b("LOT_COST_UNAVAILABLE", "warning",
                                f"Lot cost for {name} could not be computed.", underlying=name,
                                detail="no live ATM premium available to compute lot cost"))
 

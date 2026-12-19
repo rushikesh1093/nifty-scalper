@@ -25,7 +25,7 @@ import dataclasses
 import hashlib
 import logging
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date, time as dtime
 from typing import Any, Awaitable, Callable, Optional
 
@@ -276,10 +276,12 @@ async def evaluate_pre_selection(db, signal, regime_state) -> GateDecision:
                    error=f"{type(exc).__name__}: {exc}")
 
 
-def daily_trade_cap(cfg) -> int:
+def daily_trade_cap(cfg, strategy_name=None) -> int:
     """Positions allowed a day: the operator's max_trades_per_day, and never more
     than params().max_option_buys_per_day (every paper position here is a bought
     option; the iron fly keeps its own book). 0 there = no extra cap."""
+    if strategy_name == "AFTERNOON_CONTINUATION" and params().forward_trio:
+        return min(1, cfg.max_trades_per_day)
     extra = params().max_option_buys_per_day
     return min(cfg.max_trades_per_day, extra) if extra and extra > 0 else cfg.max_trades_per_day
 
@@ -295,7 +297,7 @@ async def _evidence_statuses(db) -> dict:
         from app.services.metrics import strategy_evidence, strategy_report
         try:
             log = await strategy_report.load_closed(db, ctx().run_id)
-            res = strategy_evidence.evaluate(log)
+            res = strategy_evidence.evaluate(log, rule_since=ctx().evidence_since)
             _evidence_cache.clear()
             _evidence_cache[key] = {k: v["status"] for k, v in res.items()}
         except Exception as exc:                  # evidence is advisory: never block on its failure
@@ -424,7 +426,7 @@ async def _pre_selection(db, signal, regime_state) -> GateDecision:
 
     # 8. derived daily trade count
     count = await risk_state.derived_trade_count(db, rc.run_id, day)
-    cap = daily_trade_cap(cfg)
+    cap = daily_trade_cap(cfg, signal.strategy_name)
     if count >= cap:
         return _no(Stage.RISK_GATE, ReasonCode.DAILY_TRADE_CAP,
                    f"Daily trade limit ({cap}) reached.",
@@ -489,46 +491,75 @@ async def _pre_selection(db, signal, regime_state) -> GateDecision:
 
 async def evaluate_sizing(db, signal, candidate, *, fraction: FractionDecision,
                           regime_multiplier: float) -> GateDecision:
-    p_ = params()
     rc = ctx()
     try:
         used = await risk_state.open_capital_used(db, rc.run_id)
+        realised = (await risk_state.realised_today(db, rc.run_id, trading_day())
+                    if rc.cfg.max_open_positions == 1 else 0.)
     except Exception as exc:                     # fail closed
         logger.error("[RiskGate] sizing could not read capital in use: %s", exc, exc_info=True)
         return _no(Stage.SIZING, ReasonCode.SIZED_TO_ZERO, "capital in use unreadable",
                    error=f"{type(exc).__name__}: {exc}")
 
+    return size_contract(signal, candidate, fraction=fraction, regime_multiplier=regime_multiplier,
+                         used=used, realised=realised)
+
+
+def size_contract(signal, candidate, *, fraction: FractionDecision, regime_multiplier: float,
+                  used: float, realised: float) -> GateDecision:
+    """Apply the same fill, sizing and cost rules to an explicit book snapshot."""
+    rc, p_ = ctx(), params()
     age = getattr(candidate, "tick_age_s", None)
     fill, fill_source = fills.entry_fill(
         candidate.ltp, getattr(candidate, "bid", 0), getattr(candidate, "ask", 0), age, p_)
 
     # initial risk must be positive (R6.5), checked before any capital is touched
-    eff_sl = fills.plan_sl_pct(fill, signal.sl_pct, getattr(signal, "exit_plan", None),
-                               getattr(candidate, "delta_est", None), p_)
-    sl, tgt, rr, stretched = fills.entry_levels(fill, eff_sl, signal.target_pct, p_.min_rr)
+    plan = getattr(signal, "exit_plan", None) or {}
+    eff_sl = fills.plan_sl_pct(fill, signal.sl_pct, plan, getattr(candidate, "delta_est", None), p_)
+    sl, tgt, rr, stretched = fills.entry_levels(
+        fill, eff_sl, signal.target_pct, p_.min_rr, premium_target_pts=plan.get("premium_target_pts"))
     initial_risk = round(fill - sl, 2)
     if signal.sl_pct <= 0 or initial_risk <= 0:
         return _no(Stage.SIZING, ReasonCode.INITIAL_RISK_NON_POSITIVE,
                    f"Initial risk {initial_risk:.2f} is not positive "
                    f"(actual_entry={fill} sl={sl})", actual_entry=fill, sl=sl)
 
+    if rr + fills.RR_EPSILON < p_.min_rr:
+        return _no(Stage.SIGNAL_GATE, ReasonCode.RR_INSUFFICIENT,
+                   f"Premium target R:R {rr:.3f} < minimum {p_.min_rr}",
+                   actual_entry=fill, sl=sl, target=tgt, rr=rr, min_rr=p_.min_rr)
+
     sizing = sizing_decision(
         fraction=fraction, regime_multiplier=regime_multiplier, expected_entry_fill=fill,
         lot_size=candidate.lot_size, available_capital=rc.cfg.capital - used,
         open_exposure=used, initial_risk=initial_risk)
+    one_lot_risk = round(initial_risk * candidate.lot_size + fills.expected_round_trip_cost(
+        fill, candidate.lot_size, 1, p_), 2)
     ctx_dict = dict(open_capital_used=used, binding_clamp=sizing.binding_clamp,
+                    one_lot_risk_with_fees=one_lot_risk,
+                    stop_loss=sl, target=tgt, risk_reward=rr, target_stretched=stretched,
                     trade_amount=sizing.trade_amount, lots=sizing.lots,
                     initial_risk_per_lot=round(initial_risk * candidate.lot_size, 2),
                     max_risk_rupees=round(p_.max_risk_per_trade_pct / 100.0 * rc.cfg.capital, 2),
                     expected_entry_fill=fill, fill_source=fill_source,
                     cost_per_lot=round(fill * candidate.lot_size, 2))
+    if p_.forward_trio and signal.strategy_name == "AFTERNOON_CONTINUATION":
+        ctx_dict["max_risk_rupees"] = min(1200., ctx_dict["max_risk_rupees"])
+        if one_lot_risk > 1200:
+            sizing = replace(sizing, reject=ReasonCode.SIZED_TO_ZERO, lots=0,
+                             capital_used=0., binding_clamp="max_risk_per_trade")
+            ctx_dict.update(lots=0, binding_clamp=sizing.binding_clamp)
     if sizing.reject is not None:
         cost = ctx_dict["cost_per_lot"]
+        reason = (f"{sizing.reject.value}: 1 lot {getattr(candidate, 'symbol', '')} = "
+                  f"₹{cost:.0f} ({fill:.2f} × {candidate.lot_size}); budget "
+                  f"₹{sizing.trade_amount:.0f}, free ₹{rc.cfg.capital - used:.0f}")
+        if sizing.binding_clamp == "max_risk_per_trade":
+            reason = (f"{sizing.reject.value}: one lot risks ₹{one_lot_risk:.2f} with fees, "
+                      f"above the ₹{ctx_dict['max_risk_rupees']:.2f} limit")
         return GateDecision(
             allowed=False, stage=Stage.SIZING, code=sizing.reject,
-            reason=(f"{sizing.reject.value}: 1 lot {getattr(candidate, 'symbol', '')} = "
-                    f"₹{cost:.0f} ({fill:.2f} × {candidate.lot_size}); budget "
-                    f"₹{sizing.trade_amount:.0f}, free ₹{rc.cfg.capital - used:.0f}"),
+            reason=reason,
             context=no_trade.as_context(**ctx_dict), sizing=sizing,
             regime_multiplier=regime_multiplier, fraction=fraction)
 
@@ -543,6 +574,18 @@ async def evaluate_sizing(db, signal, candidate, *, fraction: FractionDecision,
                    f"{p_.max_cost_fraction_of_edge:.0%} of edge ₹{edge:.2f}",
             context=no_trade.as_context(cost=cost, edge=edge, **ctx_dict), sizing=sizing,
             regime_multiplier=regime_multiplier, fraction=fraction)
+    # With a single open position the remaining daily budget is known before entry.
+    # Do not commit a second trade whose planned stop would cross the daily halt.
+    if rc.cfg.max_open_positions == 1:
+        remaining = min(rc.cfg.max_daily_loss, rc.cfg.capital * rc.cfg.max_daily_loss_pct / 100) + realised
+        planned_loss = round(initial_risk * qty + cost, 2)
+        if planned_loss > round(remaining, 2):
+            return GateDecision(
+                allowed=False, stage=Stage.SIZING, code=ReasonCode.DAILY_LOSS_CAP,
+                reason=f"Planned loss ₹{planned_loss:.2f} exceeds remaining daily budget ₹{remaining:.2f}",
+                context=no_trade.as_context(planned_loss=planned_loss, remaining_daily_budget=remaining,
+                                            **ctx_dict), sizing=sizing,
+                regime_multiplier=regime_multiplier, fraction=fraction)
     return _ok(stage=Stage.SIZING, sizing=sizing, regime_multiplier=regime_multiplier,
                fraction=fraction, context=no_trade.as_context(**ctx_dict))
 
@@ -565,6 +608,7 @@ async def enter(db, *, run_id: str, trading_day: date, capital_used: float,
                 advisory_used: float, insert: Callable[[Any], Awaitable[Any]],
                 duplicate_token: Optional[str] = None,
                 duplicate_symbol: Optional[str] = None,
+                strategy_name: Optional[str] = None,
                 direction_key: Optional[tuple[str, str]] = None,
                 lock_timeout_s: float = LOCK_TIMEOUT_S) -> GateDecision:
     """One transaction: lock → 13a (derived count) → 13b (derived capital) →
@@ -626,21 +670,28 @@ async def enter(db, *, run_id: str, trading_day: date, capital_used: float,
                            direction=side, open_same_direction=same_side)
 
         count = await risk_state.derived_trade_count(db, run_id, trading_day)          # 13a
-        cap = daily_trade_cap(cfg)
+        cap = daily_trade_cap(cfg, strategy_name)
         if count >= cap:
             await db.rollback()
             return _no(Stage.RISK_GATE, ReasonCode.DAILY_TRADE_CAP,
                        f"Daily trade limit ({cap}) reached while this "
                        f"signal was in selection",
                        derived_count=count, max_trades_per_day=cfg.max_trades_per_day)
+        open_count = await risk_state.open_position_count(db, run_id)
+        if open_count >= cfg.max_open_positions:
+            await db.rollback()
+            return _no(Stage.RISK_GATE, ReasonCode.MAX_OPEN_POSITIONS,
+                       f"Max open positions ({cfg.max_open_positions}) reached during selection",
+                       open_positions=open_count, max_open_positions=cfg.max_open_positions)
         locked_used = await risk_state.open_capital_used(db, run_id)                   # 13b
-        if locked_used + capital_used > cfg.capital:
+        exposure_cap = min(cfg.capital, cfg.open_exposure_cap_pct / 100.0 * cfg.capital)
+        if round(locked_used + capital_used, 2) > exposure_cap:
             await db.rollback()
             return _no(Stage.ENTRY, ReasonCode.CAPITAL_RACE_LOST,
                        f"capital in use ₹{locked_used:.0f} + ₹{capital_used:.0f} exceeds "
-                       f"₹{cfg.capital:.0f}",
+                       f"the exposure limit of ₹{exposure_cap:.0f}",
                        advisory_used=advisory_used, locked_used=locked_used,
-                       amount=capital_used, capital=cfg.capital)
+                       amount=capital_used, capital=cfg.capital, exposure_cap=exposure_cap)
         result = await insert(db)
         await db.commit()                         # releases the advisory lock
         return GateDecision(allowed=True, stage=Stage.ENTRY, code=None, reason="", result=result)

@@ -9,9 +9,12 @@ Call market_manager.startup() from FastAPI lifespan.
 """
 import asyncio
 import logging
-from datetime import date, timedelta, timezone
+import math
+from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
+import httpx
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
@@ -23,6 +26,10 @@ from app.services.cache.redis_client import redis_cache
 from app.runtime.context import trading_day
 from app.services.market_data.feed import market_feed, TickData
 from app.services.market_data.tick_writer import tick_writer
+
+from app.services.market_data.prev_session import SESSION_OPEN, SESSION_CLOSE
+from app.services.market_data.timestamps import IST, try_normalize_candle_timestamp
+from app.services.trading.session_times import trading_day_bounds_utc
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +50,22 @@ SEED_KEEP_CANDLES = 500
 # short feed tokens (26000 / 26009 / 26017) return SUCCESS with zero candles.
 # Candles are still stored under the feed token, which is what everything reads.
 INDEX_HISTORICAL_TOKENS = {"26000": "99926000", "26009": "99926009", "26017": "99926017"}
+
+
+def _history_end(now: datetime) -> datetime:
+    """Start of the last closed market minute available to a weekday session."""
+    minute = now.astimezone(IST).replace(second=0, microsecond=0) - timedelta(minutes=1)
+    if minute.time() < SESSION_OPEN:
+        minute = datetime.combine(minute.date() - timedelta(days=1), SESSION_CLOSE, IST)
+    while minute.weekday() >= 5:
+        minute = datetime.combine(minute.date() - timedelta(days=1), SESSION_CLOSE, IST)
+    return min(minute, datetime.combine(minute.date(), SESSION_CLOSE, IST) - timedelta(minutes=1))
+
+
+def _closed_session_rows(candles: list[dict]) -> list[dict]:
+    now = datetime.now(IST).replace(second=0, microsecond=0)
+    return [c for c in candles if (t := try_normalize_candle_timestamp(c.get("timestamp")))
+            is not None and t.weekday() < 5 and SESSION_OPEN <= t.time() < SESSION_CLOSE and t < now]
 
 
 async def fill_ohlc_gaps(candles: list[dict], exchange: str) -> int:
@@ -82,6 +105,26 @@ async def fill_ohlc_gaps(candles: list[dict], exchange: str) -> int:
 
 class MarketManager:
 
+    async def _refresh_instruments(self, db: AsyncSession) -> None:
+        try:
+            count = await sync_instruments(db)
+        except httpx.HTTPError as exc:
+            day = trading_day()
+            start, end = trading_day_bounds_utc(day)
+            refreshed = func.coalesce(Instrument.updated_at, Instrument.created_at)
+            cached = await db.scalar(select(func.count()).select_from(Instrument).where(
+                Instrument.exchange == "NFO", Instrument.name == "NIFTY",
+                Instrument.instrument_type == InstrumentType.OPTIDX,
+                Instrument.is_active.is_(True), Instrument.expiry >= day,
+                refreshed >= start, refreshed < end,
+            ))
+            if not cached:
+                raise
+            logger.warning("Instrument download failed (%s). Using today's cached master "
+                           "with %d active NIFTY options.", type(exc).__name__, cached)
+            return
+        logger.info("Synced %d instruments", count)
+
     async def startup(self):
         """Full startup sequence. Called from FastAPI lifespan."""
         logger.info("=== MarketManager startup ===")
@@ -101,14 +144,9 @@ class MarketManager:
 
         # 3. Sync instrument master
         async with AsyncSessionLocal() as db:
-            count = await sync_instruments(db)
-            logger.info("Synced %d instruments", count)
+            await self._refresh_instruments(db)
 
-        # 4. Build watchlist (ATM ± radius for nearest expiry)
-        watchlist = await self._build_watchlist()
-        logger.info("Watchlist: %d tokens", len(watchlist))
-
-        # 5b. Seed historical OHLC for SPOT underlyings (NIFTY / BANKNIFTY).
+        # Seed spot history before choosing the ATM strikes.
         # The strategy_runner reads spot candles from Redis
         # (`get_candles(spot_token, "ONE_MINUTE")`), but the watchlist
         # only contains NFO option tokens.  Without this, the spot candle
@@ -123,6 +161,9 @@ class MarketManager:
                 await self._seed_one_token_exchange(s_token, s_name, s_exchange)
             except Exception as exc:
                 logger.warning("Spot OHLC seed error for %s: %s", s_name, exc)
+
+        watchlist = await self._build_watchlist()
+        logger.info("Watchlist: %d tokens", len(watchlist))
 
         # 5c. Nearest-expiry index futures: the spot index carries no volume, and
         # the ORB rule reads volume off the future. Published as fut_token:<NAME>.
@@ -261,7 +302,7 @@ class MarketManager:
                     strike_range = (low, high)
                     logger.warning(
                         "[%s] Spot LTP unavailable — using fallback strike range "
-                        "%.0f–%.0f for initial watchlist. Will resubscribe on first tick.",
+                        "%.0f–%.0f for initial watchlist.",
                         underlying, low, high,
                     )
 
@@ -280,42 +321,49 @@ class MarketManager:
         # Try Redis first (already populated on restart), then REST
         try:
             cached = await redis_cache.get_ltp(token)
-            if cached:
+            if cached and math.isfinite(cached) and cached > 0:
                 return cached
         except Exception:
             pass
         try:
             quote = await angel_client.get_ltp("NSE", token, underlying)
-            return float(quote.get("ltp", 0)) or None
+            price = float(quote.get("ltp", 0))
+            if math.isfinite(price) and price > 0:
+                return price
         except Exception as exc:
             logger.warning("Could not fetch spot LTP for %s: %s", underlying, exc)
-            return None
+        try:
+            candles = _closed_session_rows(await redis_cache.get_candles(token, "ONE_MINUTE", 10))
+            if candles:
+                price = float(candles[-1]["close"])
+                if math.isfinite(price) and price > 0:
+                    logger.info("Using %s candle close %.2f for watchlist strikes", underlying, price)
+                    return price
+        except Exception as exc:
+            logger.warning("Could not read spot candles for %s: %s", underlying, exc)
+        return None
 
     # ── Historical OHLC seed ──────────────────────────────────────────────────
 
     async def _seed_historical_ohlc(self, watchlist: list[tuple[str, str]]):
         """
-        Fetch today's 1m historical OHLC from AngelOne for all watchlist tokens
-        and load them into Redis so strategies have a full day of candles immediately.
-        Uses a semaphore to cap concurrent API requests at 10.
+        Load watchlist history through the latest closed market minute into Redis.
         """
-        from datetime import datetime
-        today = date.today()
-        from_dt = f"{today} 09:15"
-        to_dt   = f"{today} 15:30"
+        end = _history_end(datetime.now(IST))
+        from_dt = f"{end.date()} 09:15"
+        to_dt = end.strftime("%Y-%m-%d %H:%M")
 
         logger.info("Seeding historical OHLC for %d tokens...", len(watchlist))
-        sem = asyncio.Semaphore(3)    # angel_client also spaces historical calls out
-
-        async def _bounded(token, symbol):
-            async with sem:
+        failed = []
+        for token, symbol in watchlist:
+            try:
                 await self._seed_one_token(token, symbol, from_dt, to_dt)
-
-        results = await asyncio.gather(
-            *[_bounded(token, symbol) for token, symbol in watchlist],
-            return_exceptions=True,
-        )
-        errors = sum(1 for r in results if isinstance(r, Exception))
+            except Exception as exc:
+                logger.warning("Chart seed for %s failed (%s)", token, type(exc).__name__)
+                failed.append(token)
+        errors = len(failed)
+        if failed:
+            logger.warning("Option history missing for %s: %s", end.date(), ", ".join(failed))
         logger.info(
             "Historical OHLC seed complete. %d OK, %d errors.",
             len(watchlist) - errors, errors
@@ -336,6 +384,7 @@ class MarketManager:
                 interval="ONE_MINUTE",
                 from_date=from_dt,
                 to_date=to_dt,
+                option_chart=True,
             )
             if candles:
                 candle_dicts = [
@@ -361,12 +410,10 @@ class MarketManager:
             try:
                 from app.db.models.ohlc import OHLC
                 from sqlalchemy import select
-                import datetime as _dt_mod
                 from datetime import timezone as _tz, timedelta as _td
                 _IST = _tz(_td(hours=5, minutes=30))
-                session_open_utc = _dt_mod.datetime.combine(
-                    date.today(), _dt_mod.time(3, 45), tzinfo=_tz.utc
-                )
+                session_open_utc = datetime.fromisoformat(from_dt).replace(tzinfo=IST).astimezone(_tz.utc)
+                session_end_utc = datetime.fromisoformat(to_dt).replace(tzinfo=IST).astimezone(_tz.utc)
                 async with AsyncSessionLocal() as db:
                     result = await db.execute(
                         select(OHLC)
@@ -374,6 +421,7 @@ class MarketManager:
                             OHLC.token    == token,
                             OHLC.interval == "ONE_MINUTE",
                             OHLC.timestamp >= session_open_utc,
+                            OHLC.timestamp <= session_end_utc,
                         )
                         .order_by(OHLC.timestamp.asc())
                         .limit(500)
@@ -396,11 +444,17 @@ class MarketManager:
                         }
                         for row in rows
                     ]
+                    candle_dicts = _closed_session_rows(candle_dicts)
             except Exception as exc2:
                 logger.debug("DB fallback seed error for token %s: %s", token, exc2)
 
+        # A slow chart backfill must never erase minutes appended by the feed.
+        start = datetime.fromisoformat(from_dt).replace(tzinfo=IST)
+        end = datetime.fromisoformat(to_dt).replace(tzinfo=IST)
+        candle_dicts = [c for c in candle_dicts
+                        if (t := try_normalize_candle_timestamp(c["timestamp"])) and start <= t <= end]
         if candle_dicts:
-            await redis_cache.set_candles(token, "ONE_MINUTE", candle_dicts)
+            await redis_cache.merge_option_history(token, candle_dicts)
         else:
             raise RuntimeError(f"No candle data (REST or DB) for token {token}")
 
@@ -417,9 +471,10 @@ class MarketManager:
              from earlier in the same day.
         """
         from datetime import timedelta as _seed_td
-        today = date.today()
+        end = _history_end(datetime.now(IST))
+        today = end.date()
         from_dt = f"{today - _seed_td(days=SEED_LOOKBACK_DAYS)} 09:15"
-        to_dt   = f"{today} 15:30"
+        to_dt = end.strftime("%Y-%m-%d %H:%M")
 
         candle_dicts: list[dict] = []
 
@@ -476,7 +531,6 @@ class MarketManager:
 
                 _IST = _tz(_td(hours=5, minutes=30))
                 # 09:15 IST = 03:45 UTC
-                session_open_utc = date.today()  # placeholder; built below
                 import datetime as _dt_mod
                 session_open_utc = _dt_mod.datetime.combine(
                     today - _seed_td(days=SEED_LOOKBACK_DAYS), _dt_mod.time(3, 45),
@@ -513,11 +567,12 @@ class MarketManager:
                         }
                         for row in rows
                     ]
+                    candle_dicts = _closed_session_rows(candle_dicts)
                     logger.info(
                         "DB fallback: seeded %d candles for %s from OHLC table "
                         "(earliest %s)",
                         len(candle_dicts), symbol,
-                        candle_dicts[0]["timestamp"],
+                        candle_dicts[0]["timestamp"] if candle_dicts else None,
                     )
                 else:
                     logger.info(
@@ -541,15 +596,7 @@ class MarketManager:
             by the instrument's lot size.
           - the still-forming current minute is dropped: the live builder emits
             that minute when it closes, and keeping both left a duplicate."""
-        from datetime import datetime, timezone
-        from app.services.market_data.timestamps import try_normalize_candle_timestamp as _ts
-        now_min = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-        out = []
-        for c in candles:
-            t = _ts(c.get("timestamp"))
-            if t is not None and t.astimezone(timezone.utc) >= now_min:
-                continue
-            out.append(c)
+        out = _closed_session_rows(candles)
         if exchange == "NFO":
             lot = await self._lot_size(token)
             if lot and lot > 1:

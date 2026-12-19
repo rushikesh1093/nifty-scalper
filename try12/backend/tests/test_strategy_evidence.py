@@ -21,6 +21,26 @@ def _rows(strategy, n, mean, start=date(2026, 11, 2), sd=1.0, seed=1):
     return out
 
 
+def test_paper_variants_keep_replays_and_prior_evidence_separate(monkeypatch):
+    from types import SimpleNamespace
+    from app.core.config import settings
+    from app.core.trading_params import TradingParams
+    from app.runtime.live import params_from_row
+
+    monkeypatch.setattr(settings, "PAPER_MOMENTUM_2R", True)
+    monkeypatch.setattr(settings, "PAPER_EMA_RSI_MORNING_ONLY", True)
+    p = params_from_row(SimpleNamespace(max_open_positions=2))
+    assert p.momentum_2r and p.ema_rsi_morning_only and p.max_open_positions == 2
+    dates = se.paper_rule_since(p)
+    for strategy in ("EMA_RSI_PULLBACK_15M", "MOMENTUM_BURST"):
+        rows = [dict(strategy=strategy, trading_day=d, r_net=r)
+                for d, r in (("2026-12-11", -1), ("2026-12-14", 2))]
+        result = se.evaluate(rows, rule_since=dates)[strategy]
+        assert result["counted"] == 1 and result["stats"]["total_r"] == 2
+        assert se.evaluate(rows)[strategy]["counted"] == 2
+    assert se.paper_rule_since(TradingParams()) == se.RULE_SINCE
+
+
 def test_only_trades_since_the_rule_change_count():
     old = _rows("FIRST_CANDLE_BREAKOUT", 10, 0.5, start=date(2026, 10, 1))
     new = _rows("FIRST_CANDLE_BREAKOUT", 6, -0.2)

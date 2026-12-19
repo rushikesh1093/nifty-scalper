@@ -40,8 +40,10 @@ import logging
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket
+from app.api.dashboard_stream import relay
+from app.services.market_data.levels import IST
+from pydantic import BaseModel, Field
 from sqlalchemy import select, desc, and_
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -60,7 +62,7 @@ from app.services.trading.mode_manager import mode_manager
 from app.services.trading.paper_engine import paper_engine
 from app.services.trading.option_selector import option_selector
 from app.strategies.base import Direction
-from app.strategies.names import ALL_STRATEGY_NAMES
+from app.strategies.names import ALL_STRATEGY_NAMES, PAPER_NAMES, paper_flags
 from app.core.config import settings
 
 router = APIRouter(prefix="/trading", tags=["trading"])
@@ -89,8 +91,8 @@ class StrategyFlagUpdate(BaseModel):
 class OptionSelectorRequest(BaseModel):
     direction:   str          # BUY or SELL
     underlying:  str          # NIFTY or BANKNIFTY
-    spot_price:  float
-    expiry:      Optional[str] = None   # YYYY-MM-DD
+    spot_price:  float = Field(gt=0, allow_inf_nan=False)
+    expiry:      Optional[date] = None   # YYYY-MM-DD
     # The setup the strategies actually trade (0.15 / 0.30 = 1:2), so the
     # diagnostic ranks candidates against the same R:R gate as production.
     sl_pct:      float = 0.15
@@ -201,7 +203,7 @@ async def get_config():
         "available_capital":   round(capital - used, 2),
         "slippage_pct":        cfg.slippage_pct,
         "square_off_time":     cfg.square_off_time,
-        "strategy_flags":      cfg.strategy_flags,
+        "strategy_flags":      paper_flags(cfg.strategy_flags),
         "live_mode_confirmed": cfg.live_mode_confirmed,
         "study_phase":         cfg.study_phase,
         "max_trades_per_day":  cfg.max_trades_per_day,
@@ -238,9 +240,9 @@ async def update_config(body: ConfigUpdate):
 @router.put("/config/strategy-flag")
 async def update_strategy_flag(body: StrategyFlagUpdate):
     from app.runtime.context import params as _params
-    if body.strategy_name not in ALL_STRATEGY_NAMES:
+    if body.strategy_name not in PAPER_NAMES:
         raise HTTPException(status_code=400,
-                            detail=f"strategy_name must be one of {sorted(ALL_STRATEGY_NAMES)}")
+                            detail=f"strategy_name must be one of {sorted(PAPER_NAMES)}")
     await mode_manager.update_strategy_flag(body.strategy_name, body.enabled)
     return {"status": "updated", "strategy": body.strategy_name, "enabled": body.enabled,
             "effective_within_s": _params().params_cache_ttl_s}
@@ -472,10 +474,11 @@ async def get_signal_diagnostics():
     from app.services.trading.signal_diagnostics import (
         SESSION_WINDOW_NOTE, derive_blockers, format_session_window, session_window_open, vix_gate,
     )
-    from app.services.trading.regime_rules import get_regime_rule
+    from app.services.trading.option_selector import choose_expiry
     from app.services.trading.strategy_orchestrator import strategy_orchestrator
     from app.services.cache.redis_client import redis_cache
     from app.services.market_data.levels import IST, parse_candle_ts
+    from app.strategies.strategies import SUPPORTED_UNDERLYINGS
     from app.db.base import AsyncSessionLocal
     from app.db.models.instrument import Instrument, InstrumentType, OptionType
     from app.services.broker.instrument_sync import get_active_expiries
@@ -532,7 +535,7 @@ async def get_signal_diagnostics():
         if cfg:
             mode = cfg.mode.value if hasattr(cfg.mode, "value") else str(cfg.mode)
             study_phase = bool(cfg.study_phase)
-            strategy_flags = cfg.strategy_flags or {}
+            strategy_flags = paper_flags(cfg.strategy_flags)
     except Exception as exc:
         _probe_failed("CONFIG_PROBE", exc)
 
@@ -662,26 +665,29 @@ async def get_signal_diagnostics():
                     extra["prev_day_snapshot"] = snap_date.isoformat() if snap_date else None
                     info["prev_day_snapshot"] = extra["prev_day_snapshot"]
 
-                    # CAPITAL_BELOW_LOT_COST: nearest-expiry ATM CE/PE premium x lot size
+                    # Use the same expiry as entry. The front week can be
+                    # ineligible while the next week has valid quotes.
                     if info["spot"]:
                         step = 50 if u == "NIFTY" else 100
                         atm = round(info["spot"] / step) * step
                         expiries = await get_active_expiries(db, u, as_of=now_ist.date())
+                        expiry = choose_expiry(expiries, today=now_ist.date(), now_t=now_ist.time(),
+                                               underlying=u, tp=_params()).expiry
                         insts = []
-                        if expiries:
+                        if expiry:
                             insts = (await db.execute(
                                 select(Instrument).where(
                                     Instrument.name == u,
                                     Instrument.instrument_type == InstrumentType.OPTIDX,
-                                    Instrument.expiry == expiries[0],
+                                    Instrument.expiry == expiry,
                                     Instrument.strike == atm,
                                     Instrument.option_type.in_([OptionType.CE, OptionType.PE]),
                                     Instrument.is_active == True,  # noqa: E712
                                 )
                             )).scalars().all()
                         chain_ltp: dict = {}
-                        if expiries:
-                            chain = await redis_cache.get_option_chain(u, str(expiries[0]))
+                        if expiry:
+                            chain = await redis_cache.get_option_chain(u, str(expiry))
                             for s in (chain or {}).get("strikes", []):
                                 if s.get("token") and s.get("ltp"):
                                     chain_ltp[str(s["token"])] = float(s["ltp"])
@@ -705,7 +711,7 @@ async def get_signal_diagnostics():
     # Strategies
     strategies = {"total": None, "enabled": None, "disabled": []}
     try:
-        names = list(ALL_STRATEGY_NAMES)    # canonical universe, never strategy_flags.keys()
+        names = list(PAPER_NAMES)
         if names:
             disabled = [n for n in names if strategy_flags.get(n, True) is False]
             strategies = {"total": len(names), "enabled": len(names) - len(disabled), "disabled": disabled}
@@ -716,9 +722,14 @@ async def get_signal_diagnostics():
         "now_ist": now_ist, "session_start": start, "session_end": end,
         "db_available": db_available, "runner_running": runner_running, "study_phase": study_phase,
         "feed": feed, "vix": vix, "capital": capital, "strategies": strategies,
-        "underlyings": [{**{k: v for k, v in i.items() if k != "_extra"}, **i["_extra"]} for i in underlyings],
+        "underlyings": [{**i, **i["_extra"]} for i in underlyings
+                        if i["underlying"] in SUPPORTED_UNDERLYINGS],
         "probe_errors": probe_errors,
     })
+    for name in _params().evidence_blocked_strategies:
+        if name in PAPER_NAMES and strategy_flags.get(name, False):
+            blockers.append({"code": "EVIDENCE_BLOCKED", "severity": "warning",
+                             "message": f"{name} records signals, but the research policy blocks its paper entries."})
 
     return SignalDiagnosticsResponse(
         as_of=now_ist.isoformat(),
@@ -997,7 +1008,7 @@ async def clear_test_trades(body: Optional[ClearTestTrades] = None,
 @router.get("/pnl")
 async def get_pnl_today(run_id: str = Depends(run_id_query),
                         db: AsyncSession = Depends(get_db)):
-    today = date.today()
+    today = datetime.now(IST).date()
     result = await db.execute(
         select(DailyPnLSummary).where(DailyPnLSummary.run_id == run_id,
                                       DailyPnLSummary.date == today)
@@ -1034,10 +1045,11 @@ async def get_pnl_history(
     run_id: str = Depends(run_id_query),
     db: AsyncSession = Depends(get_db),
 ):
-    since = date.today() - timedelta(days=days)
+    today = datetime.now(IST).date()
+    since = today - timedelta(days=days - 1)
     result = await db.execute(
         select(DailyPnLSummary)
-        .where(DailyPnLSummary.run_id == run_id, DailyPnLSummary.date >= since)
+        .where(DailyPnLSummary.run_id == run_id, DailyPnLSummary.date.between(since, today))
         .order_by(DailyPnLSummary.date)
     )
     rows = result.scalars().all()
@@ -1082,7 +1094,8 @@ async def select_option(body: OptionSelectorRequest, db: AsyncSession = Depends(
     except ValueError:
         raise HTTPException(status_code=400, detail="direction must be BUY or SELL")
 
-    expiry = date.fromisoformat(body.expiry) if body.expiry else None
+    if body.underlying.upper() not in ("NIFTY", "BANKNIFTY"):
+        raise HTTPException(status_code=400, detail="Unknown underlying")
 
     from app.runtime.context import ctx, params as _params
     from app.services.trading.risk_gate import round_to_500
@@ -1091,7 +1104,7 @@ async def select_option(body: OptionSelectorRequest, db: AsyncSession = Depends(
     result = await option_selector.select_top_n(
         db=db, direction=direction,
         underlying=body.underlying.upper(),
-        spot_price=body.spot_price, n=3,
+        spot_price=body.spot_price, n=3, expiry=body.expiry,
         sl_pct=body.sl_pct, target_pct=body.target_pct, params=p,
         # the diagnostic previews the 1.0x budget: fixed fraction of capital
         base_amount=round_to_500(p.fixed_fraction_pct / 100.0 * ctx().cfg.capital),
@@ -1132,13 +1145,12 @@ async def select_option(body: OptionSelectorRequest, db: AsyncSession = Depends(
 @router.get("/market-study/intraday")
 async def get_intraday_features(
     underlying: str = "NIFTY",
-    date_str:   Optional[str] = Query(None, alias="date"),
+    date_str:   Optional[date] = Query(None, alias="date"),
     limit:      int = Query(100, ge=1, le=500),
     db: AsyncSession = Depends(get_db),
 ):
-    target_date = date.fromisoformat(date_str) if date_str else date.today()
+    target_date = date_str or datetime.now(IST).date()
     # Use IST-aware bounds so the query matches snapshot_time (timezone-aware UTC column)
-    IST = timezone(timedelta(hours=5, minutes=30))
     day_start = datetime.combine(target_date, datetime.min.time()).replace(tzinfo=IST)
     day_end   = datetime.combine(target_date + timedelta(days=1), datetime.min.time()).replace(tzinfo=IST)
     result = await db.execute(
@@ -1190,12 +1202,13 @@ async def get_daily_snapshots(
     days:       int = Query(30, ge=1, le=90),
     db: AsyncSession = Depends(get_db),
 ):
-    since = date.today() - timedelta(days=days)
+    today = datetime.now(IST).date()
+    since = today - timedelta(days=days - 1)
     result = await db.execute(
         select(MarketDailySnapshot)
         .where(
             MarketDailySnapshot.underlying == underlying.upper(),
-            MarketDailySnapshot.date >= since,
+            MarketDailySnapshot.date.between(since, today),
         )
         .order_by(MarketDailySnapshot.date)
     )
@@ -1228,10 +1241,11 @@ async def get_daily_snapshots(
     ]
 
 @router.get("/market-study/vix")
-async def get_vix_history(days: int = Query(30), db: AsyncSession = Depends(get_db)):
-    since = date.today() - timedelta(days=days)
+async def get_vix_history(days: int = Query(30, ge=1, le=3650), db: AsyncSession = Depends(get_db)):
+    today = datetime.now(IST).date()
+    since = today - timedelta(days=days - 1)
     result = await db.execute(
-        select(VIXData).where(VIXData.date >= since).order_by(VIXData.date)
+        select(VIXData).where(VIXData.date.between(since, today)).order_by(VIXData.date)
     )
     rows = result.scalars().all()
     return [{"date": str(r.date), "open": r.open, "high": r.high,
@@ -1245,23 +1259,4 @@ async def get_vix_history(days: int = Query(30), db: AsyncSession = Depends(get_
 async def ws_signals(websocket: WebSocket):
     """Streams new signals and position events to the frontend in real-time."""
     await websocket.accept()
-    import redis.asyncio as aioredis
-
-    pubsub_client = aioredis.from_url(
-        settings.REDIS_URL, encoding="utf-8", decode_responses=True
-    )
-    pubsub = pubsub_client.pubsub()
-    await pubsub.subscribe("signals:paper_trade", "signals:live_trade")
-
-    try:
-        async for message in pubsub.listen():
-            if message["type"] == "message":
-                try:
-                    await websocket.send_text(message["data"])
-                except WebSocketDisconnect:
-                    break
-    except (WebSocketDisconnect, asyncio.CancelledError):
-        pass
-    finally:
-        await pubsub.unsubscribe("signals:paper_trade", "signals:live_trade")
-        await pubsub_client.aclose()
+    await relay(websocket, "signals:paper_trade", "signals:live_trade")

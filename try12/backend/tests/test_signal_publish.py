@@ -24,6 +24,9 @@ class _Session:
     async def commit(self):
         pass
 
+    async def flush(self):
+        self.obj.id = 4242
+
     async def refresh(self, obj):
         obj.id = 4242
 
@@ -74,6 +77,13 @@ async def test_publishes_eight_field_payload_on_paper_channel(wired):
         "direction": "SELL", "status": "SKIPPED", "time": "2026-10-06T08:00:51+00:00",
         "skip_reason": "momentum failed",
     }
+
+
+async def test_uncommitted_selection_is_not_published(wired):
+    calls, _ = wired
+    await pe_mod.paper_engine._save_signal(_signal(), SignalStatus.SELECTED, db=_Session(), commit=False)
+    await _drain()
+    assert calls == []
 
 
 async def test_live_mode_publishes_on_live_channel(wired):

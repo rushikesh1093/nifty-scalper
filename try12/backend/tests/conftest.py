@@ -11,9 +11,11 @@ import sys
 from datetime import datetime, timezone
 
 os.environ.update({
+    "PAPER_FORWARD_TRIO": "false",
     "POSTGRES_HOST": "127.0.0.1",
     "POSTGRES_PORT": "1",
     "POSTGRES_DB": "pytest_blocked",
+    "PAPER_MAX_RISK_PER_TRADE_PCT": "12.5",  # isolate baseline tests from the operator's profile
     "REDIS_HOST": "127.0.0.1",
     "REDIS_PORT": "1",
     "ANGEL_API_KEY": "",

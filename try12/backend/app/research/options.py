@@ -43,7 +43,7 @@ class Quotes:
     option_archive, NIFTY and BANKNIFTY, with an ``underlying`` column)."""
 
     def __init__(self, path: str, underlying: str = "NIFTY"):
-        con = sqlite3.connect(f"file:{Path(path).as_posix()}?mode=ro", uri=True)
+        con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
         cols = {r[1] for r in con.execute("pragma table_info(opt_min)")}
         where = " where underlying = ?" if "underlying" in cols else ""
         args = (underlying,) if where else ()

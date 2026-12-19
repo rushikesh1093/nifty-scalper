@@ -403,7 +403,7 @@ export function CompareView() {
         title="Compare backtests"
         description="Two runs side by side. Δ is B − A. Each side states its own provenance; neither SYNTHETIC nor UNVERIFIED runs are evidence of edge."
         actions={
-          <Link href="/backtest" className="text-table text-text-2 underline decoration-border-2 underline-offset-2 hover:text-text-1">
+          <Link href="/backtest/advanced" className="text-table text-text-2 underline decoration-border-2 underline-offset-2 hover:text-text-1">
             ← Back to runs
           </Link>
         }

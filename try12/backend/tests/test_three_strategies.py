@@ -55,6 +55,33 @@ def test_resample_aligns_to_0915_and_drops_the_incomplete_bar():
     assert len(bars5) == 1 and bars5[0]["end"].strftime("%H:%M") == "09:20"
 
 
+def test_duplicate_minute_cannot_replace_a_missing_minute_or_double_volume():
+    rows = expand([(10, 11, 9, 10)] * 10, 1)
+    for row in rows:
+        row["volume"] = 1
+    bars = resample(rows[:2] + rows[3:] + [rows[1], dict(rows[-1], volume=3)], 5)
+    assert [(bar["start"], bar["volume"]) for bar in bars] == [(OPEN + timedelta(minutes=5), 7)]
+
+
+@pytest.mark.parametrize("index", [1, 3, 5, 6, 7])
+@pytest.mark.parametrize("side, failed", [("BUY", 99), ("SELL", 101)])
+def test_new_level_exits_require_a_completed_bar_and_support_old_plans(index, side, failed):
+    strategy = build_strategies()[index]
+    n = strategy.BAR_MINUTES
+    candles = expand([(100, 102, 98, 100), (100, 102, 98, failed)], n)
+    plan = xp.ExitPlan(strategy.name, side, 100, 90 if side == "BUY" else 110,
+                       invalidation_level=100, last_bar_start=OPEN.isoformat())
+    if index == 3:
+        plan.trail_atr = 10
+        plan.last_bar_start = (OPEN + timedelta(minutes=n - 1)).isoformat()
+    with at(2 * n):
+        assert strategy.candle_exit(plan, candles[:-1], {}) is None
+        assert strategy.candle_exit(plan, candles, {}) == xp.SETUP_FAILED
+        legacy = plan.to_dict()
+        del legacy["invalidation_level"]
+        assert xp.ExitPlan.from_dict(legacy).invalidation_level is None
+
+
 def test_build_strategies_is_nifty_only():
     assert [s.name for s in build_strategies("NIFTY")][:3] == [
         "VWAP_EMA_PULLBACK", "ORB_BREAKOUT", "SUPERTREND_EMA"]       # + four more (test_new_strategies)
@@ -167,6 +194,13 @@ def test_orb_breakout_long_plan():
     assert plan.spot_target == 22120.0                        # OR high + width
     assert plan.breakeven_trigger == pytest.approx(22075 + 0.5 * (22120 - 22075))
     assert plan.time_stop_minutes == 90 and sig.sl_pct == 0.25
+
+
+def test_orb_skips_breakout_when_an_opening_minute_is_missing():
+    candles = orb_candles((22045, 22058, 22030, 22050), (22050, 22080, 22048, 22075))
+    candles[7] = candles[6].copy()  # fifteen rows but only fourteen distinct minutes
+    with at(25):
+        assert evaluate(ORBBreakoutStrategy(), candles) is None
 
 
 def test_orb_width_filter():

@@ -95,7 +95,8 @@ REGIME_RULES: dict[str, RegimeRule] = {
               "momentum-flip and range-break edges, CE only",
     ),
     "BEAR_TREND_NORMAL_VOL": RegimeRule(
-        enabled_strategies=_TREND, allowed_directions=_SELL, position_multiplier=1.0,
+        enabled_strategies=_TREND | {S.AFTERNOON_CONTINUATION.value, S.LOWER_HIGH.value,
+                                     S.PRIOR_CLOSE_LOSS.value}, allowed_directions=_SELL, position_multiplier=1.0,
         notes="Mirror of BULL_TREND_NORMAL_VOL — PE only",
     ),
     "TREND_HIGH_VOL": RegimeRule(
@@ -113,7 +114,8 @@ REGIME_RULES: dict[str, RegimeRule] = {
               "flip and pullback continuation, CE only",
     ),
     "BREAKOUT_EVENT_BEARISH": RegimeRule(
-        enabled_strategies=_BREAKOUT, allowed_directions=_SELL,
+        enabled_strategies=_BREAKOUT | {S.AFTERNOON_CONTINUATION.value, S.LOWER_HIGH.value,
+                                        S.PRIOR_CLOSE_LOSS.value}, allowed_directions=_SELL,
         position_multiplier=1.0,          # 0.5 when ATR_percentile > 70 (get_regime_rule)
         notes="Mirror of BREAKOUT_EVENT_BULLISH",
     ),
@@ -124,13 +126,12 @@ REGIME_RULES: dict[str, RegimeRule] = {
         notes="Coiled tape: only the opening-range break (its width filter applies)",
     ),
     "RANGE_NORMAL_VOL": RegimeRule(
-        enabled_strategies=_RANGE,
+        enabled_strategies=_RANGE | {S.FAILED_GAP_DOWN.value},
         allowed_directions=_BOTH, position_multiplier=1.0,
-        notes="Sideways: trend and momentum entries whipsaw here; only the "
-              "opening-range break may fire",
+        notes="Sideways market with range setups and failed gap recovery",
     ),
     "RANGE_BOUND": RegimeRule(
-        enabled_strategies=_RANGE,
+        enabled_strategies=_RANGE | {S.FAILED_GAP_DOWN.value},
         allowed_directions=_BOTH, position_multiplier=1.0,
         notes="Low ADX and few VWAP crosses at any ATR percentile — emitted only "
               "with TradingParams.regime_range_bound, for minutes that would "

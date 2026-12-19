@@ -19,6 +19,7 @@ from sqlalchemy import select
 
 from app.core.trading_params import TradingParams
 from app.runtime.context import RunConfig, RuntimeContext
+from app.strategies.names import paper_runtime_flags
 
 logger = logging.getLogger(__name__)
 
@@ -35,14 +36,28 @@ def _overlay_columns() -> tuple[str, ...]:
     return tuple(sorted(cols & TradingParams.field_names()))
 
 
+def paper_overrides(columns: dict) -> dict:
+    """Use the same one-lot and risk policy at configuration write and startup."""
+    from app.core.config import settings
+    return dict(columns, max_risk_per_trade_pct=settings.PAPER_MAX_RISK_PER_TRADE_PCT,
+                partial_exit_enabled=columns.get("max_lots_per_trade") != 1)
+
+
 def params_from_row(row) -> TradingParams:
-    """TradingParams defaults overlaid by the row's same-named, non-null columns."""
-    overrides = {}
+    """Resolve paper strategy variants and overlay the operator's saved risk settings."""
+    from app.core.config import settings
+    overrides = {
+        "momentum_2r": settings.PAPER_MOMENTUM_2R,
+        "ema_rsi_morning_only": settings.PAPER_EMA_RSI_MORNING_ONLY,
+        "pair_confirmation": settings.PAPER_PAIR_CONFIRMATION and
+            getattr(getattr(row, "mode", None), "value", getattr(row, "mode", None)) == "PAPER",
+    }
+    overrides["forward_trio"] = settings.PAPER_FORWARD_TRIO and overrides["pair_confirmation"]
     for k in _overlay_columns():
         v = getattr(row, k, None)
         if v is not None:
             overrides[k] = v
-    return dataclasses.replace(TradingParams(), **overrides)
+    return dataclasses.replace(TradingParams(), **paper_overrides(overrides))
 
 
 def run_config_from(row) -> RunConfig:
@@ -63,7 +78,7 @@ def run_config_from(row) -> RunConfig:
         square_off_time=str(row.square_off_time or "15:15"),
         entry_cutoff_buffer_min=int(getattr(row, "entry_cutoff_buffer_min", None)
                                     or defaults.entry_cutoff_buffer_min),
-        user_strategy_flags=dict(row.strategy_flags or {}),
+        user_strategy_flags=paper_runtime_flags(row.strategy_flags),
     )
 
 
@@ -186,8 +201,9 @@ class DbUserFlags:
 
     def __init__(self, session_factory: Callable, initial_row=None, ttl_s: float = 30) -> None:
         def _flags(row) -> dict[str, bool]:
-            return dict(row.strategy_flags or {})
-        initial = _flags(initial_row) if initial_row is not None else {}
+            # Retained implementations may still manage exits after restart.
+            return paper_runtime_flags(row.strategy_flags)
+        initial = _flags(initial_row) if initial_row is not None else paper_runtime_flags(None)
         self._cache = _TtlRowValue(session_factory, _flags, initial, ttl_s=ttl_s)
 
     def current(self) -> dict[str, bool]:
@@ -335,6 +351,7 @@ def live_context(row, session_factory: Callable) -> RuntimeContext:
     ensure_config returned, read after the paper preflight passed."""
     from app.services.cache.redis_client import redis_cache
 
+    from app.services.metrics.strategy_evidence import paper_rule_since
     params = DbTradingParams(session_factory, initial_row=row)
     return RuntimeContext(
         run_id=LIVE_RUN_ID,
@@ -346,6 +363,7 @@ def live_context(row, session_factory: Callable) -> RuntimeContext:
         cfg=run_config_from(row),
         user_flags=DbUserFlags(session_factory, initial_row=row,
                                ttl_s=params.current().params_cache_ttl_s),
+        evidence_since=paper_rule_since(params.current()),
         instruments=LiveInstruments(),
         control=DbRunControl(session_factory),
         is_replay=False,

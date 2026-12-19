@@ -41,7 +41,7 @@ const config: Config = {
       // Type scale (design §6.3): micro labels, table body, body, panel titles, hero numbers.
       fontSize: {
         micro:   ["10px", { lineHeight: "14px", letterSpacing: "0.05em" }],
-        table:   ["11px", { lineHeight: "16px" }],
+        table:   ["12px", { lineHeight: "18px" }],
         body:    ["13px", { lineHeight: "20px" }],
         title:   ["15px", { lineHeight: "22px" }],
         hero:    ["20px", { lineHeight: "28px" }],

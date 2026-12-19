@@ -1,36 +1,8 @@
 """
-The three NIFTY option-buying strategies (app.strategies.names).
-
-Each emits BUY (buy ATM CE) or SELL (buy ATM PE) signals and attaches a spot
-exit plan (app.services.trading.exit_plan) that paper_engine enforces next to
-the premium hard stop (``sl_pct``):
-
-  VWAP_EMA_PULLBACK  3-min. Trend (close vs VWAP, EMA 9 vs 21) → pullback to
-                     within 5 pts of EMA 9/21 without a close through EMA 21 →
-                     green/red trigger back across EMA 9 with RSI 50-70 / 30-50.
-                     Stop: pullback low/high or 20 % premium. T1 = 1.5 R: book
-                     half, stop to entry. Rest trails on EMA 9 (3-min close).
-                     Hard exit on a 3-min close back across VWAP.
-  ORB_BREAKOUT       5-min. OR = 09:15-09:30, width 40-120 pts. Close beyond
-                     the OR (futures volume > 1.2× earlier bars). Stop: a
-                     quarter of the OR width back inside the range, or 25 %
-                     premium. Target: breakout level ± OR width; stop to entry
-                     at 50 % of the way; 90-min time exit (real-path sweep:
-                     the OR-mid stop and 45-min exit lost most). One trade per direction, no entries after
-                     11:00, one reverse trade only after a stop-out.
-  SUPERTREND_EMA     1-min. Supertrend(10, 2) flip + EMA 5/13 cross within ±2
-                     bars, ADX(14) > 20. Stop: Supertrend line (trailed) or
-                     15 % premium. Target +8 pts premium (+20 needs ~38 NIFTY
-                     pts in 10 min: reached ~15 % of the time on real data).
-                     Exit on an adverse flip; 10-min time stop; 3-bar cooldown after an exit;
-                     max 6 trades a day.
-  CPR_VWAP           5-min, 09:30-13:00, only when yesterday's CPR is narrow
-                     (|TC - BC| < 0.20 % of P). First close beyond the CPR on
-                     the same side of session VWAP. Stop: the other side of
-                     the CPR. Exit: 5-min Supertrend(10, 3) trail, close
-                     across it, 15:15. One trade a day; puts only
-                     (pe_only_strategies). A paper forward test: +0.16R after
-                     costs for puts 2023-26, not proven (NEW_STRATEGY_RESULTS.md).
+Intraday NIFTY option-buying strategies. BUY buys a call and SELL buys a put.
+Entries use completed session bars. Fixed-level setups exit on a close back
+through their invalidation level alongside the tick-based stop and target.
+Indicator-driven setups trail on the timeframe specified by each strategy.
 
 Point thresholds are NIFTY points, so these strategies are built for NIFTY
 only (build_strategies returns none for other underlyings).
@@ -50,6 +22,7 @@ from app.services.trading.exit_plan import ExitPlan
 from app.strategies.base import BaseStrategy, Direction, SignalEvent
 from app.strategies.indicators import atr, ema, resample, rsi, supertrend, vwap
 from app.strategies.names import ALL_STRATEGY_NAMES, StrategyName
+from app.strategies.pair_confirmation import aligned_pullback, midday_burst
 from app.services.market_data.timestamps import try_normalize_candle_timestamp
 
 logger = logging.getLogger(__name__)
@@ -86,6 +59,13 @@ def _new_bars(plan, bars: list[dict]) -> list[int]:
     return idx
 
 
+def _continuous(bars: list[dict], count: int) -> bool:
+    """Setup bars must touch end-to-start. Indicator warm-up can span sessions."""
+    if len(bars) < count:
+        return False
+    return bars[-1]["end"] - bars[-count]["start"] == count * (bars[-1]["end"] - bars[-1]["start"])
+
+
 def _session_vwap_at(candles: list[dict]) -> dict:
     """Today's session VWAP after each 1-min candle, keyed by the candle's close
     time (aware IST), so a bar's VWAP is the value at the bar's end."""
@@ -115,15 +95,30 @@ class _PlanStrategy(BaseStrategy):
     def _bars(self, candles: list[dict]) -> list[dict]:
         return resample(self.history or candles, self.BAR_MINUTES)
 
-    def _new_bar(self, bars: list[dict]) -> bool:
+    def _new_bar(self, bars: list[dict], candles=None) -> bool:
         """True once per completed bar, and only for today's bars."""
         if not bars:
             return False
+        if candles:
+            latest = _ts(candles[-1])
+            if latest is None or latest.replace(second=0, microsecond=0) + timedelta(minutes=1) != bars[-1]["end"]:
+                return False
         start = bars[-1]["start"]
-        if start == self._last_bar_start or start.date() != trading_day():
+        if start.date() != trading_day() or (
+            self._last_bar_start is not None and start <= self._last_bar_start
+        ):
             return False
         self._last_bar_start = start
         return True
+
+    def candle_exit(self, plan, candles, indicators) -> Optional[str]:
+        if plan.invalidation_level is None:
+            return None
+        bars = self._bars(candles)
+        for i in _new_bars(plan, bars):
+            if xp.breached(plan.side, bars[i]["close"], plan.invalidation_level):
+                return xp.SETUP_FAILED
+        return None
 
     def _roll_day(self) -> bool:
         day = trading_day()
@@ -150,11 +145,7 @@ class _PlanStrategy(BaseStrategy):
         if problems:
             logger.debug("[%s] plan rejected: %s", self.name, "; ".join(problems))
             return None
-        sig = self._make_signal(direction, spot, indicators, notes, exit_plan=plan.to_dict())
-        # The premium R:R filter checks target_pct / sl_pct. The real target is
-        # the spot plan, so the premium target is recorded at exactly the floor.
-        sig.target_pct = round(self.sl_pct * params().min_rr, 6)
-        return sig
+        return self._make_signal(direction, spot, indicators, notes, exit_plan=plan.to_dict())
 
 
 # ─── 1. VWAP + EMA Pullback (3-min trend scalp) ──────────────────────────────
@@ -178,7 +169,7 @@ class VWAPEMAPullbackStrategy(_PlanStrategy):
 
     async def evaluate(self, candles, indicators) -> Optional[SignalEvent]:
         bars = self._bars(candles)
-        if len(bars) < 22 or not self._new_bar(bars):
+        if len(bars) < 22 or not self._new_bar(bars, candles):
             return None
         if self.open_positions:
             return None
@@ -189,6 +180,8 @@ class VWAPEMAPullbackStrategy(_PlanStrategy):
         if vwap_v is None:
             return None
 
+        if not _continuous(bars, self.PULLBACK_BARS):
+            return None
         e9, e21, r = self._emas(bars)
         t = len(bars) - 1
         win = range(t - self.PULLBACK_BARS + 1, t + 1)
@@ -202,6 +195,7 @@ class VWAPEMAPullbackStrategy(_PlanStrategy):
             held = all(bars[i]["close"] >= e21[i] and e9[i] > e21[i] for i in win)
             recent_touch = bool(touches) and touches[-1] >= t - 1
             if (recent_touch and held and c > o and c > e9[t]
+                    and (last["low"] <= e9[t] or bars[t - 1]["close"] <= e9[t - 1])
                     and self.RSI_LONG[0] <= rsi_t <= self.RSI_LONG[1]):
                 stop = min(bars[i]["low"] for i in range(touches[0], t + 1))
                 risk = c - stop
@@ -218,6 +212,7 @@ class VWAPEMAPullbackStrategy(_PlanStrategy):
             held = all(bars[i]["close"] <= e21[i] and e9[i] < e21[i] for i in win)
             recent_touch = bool(touches) and touches[-1] >= t - 1
             if (recent_touch and held and c < o and c < e9[t]
+                    and (last["high"] >= e9[t] or bars[t - 1]["close"] >= e9[t - 1])
                     and self.RSI_SHORT[0] <= rsi_t <= self.RSI_SHORT[1]):
                 stop = max(bars[i]["high"] for i in range(touches[0], t + 1))
                 risk = stop - c
@@ -300,14 +295,11 @@ class ORBBreakoutStrategy(_PlanStrategy):
 
     def opening_range(self, candles) -> Optional[tuple[float, float]]:
         """(high, low) of today's 09:15-09:29 one-minute candles, or None until
-        the range is complete (first and last minute both present)."""
+        all fifteen distinct minutes are present."""
         today = trading_day()
         rng = [(dt, c) for c in candles if (dt := _ts(c)) is not None and dt.date() == today
                and self.OR_START <= _t(dt) < self.OR_END]
-        if not rng:
-            return None
-        mins = {_t(dt) for dt, _ in rng}
-        if dtime(9, 15) not in mins or dtime(9, 29) not in mins:
+        if len({dt.minute for dt, _ in rng}) != 15:
             return None
         return (max(float(c["high"]) for _, c in rng), min(float(c["low"]) for _, c in rng))
 
@@ -333,7 +325,7 @@ class ORBBreakoutStrategy(_PlanStrategy):
         if self._roll_day():
             self._trades = []
         bars = resample(candles, self.BAR_MINUTES)       # today only: no warm-up needed
-        if len(bars) < 4 or not self._new_bar(bars):
+        if len(bars) < 4 or not self._new_bar(bars, candles):
             return None
         last = bars[-1]
         if _t(last["start"]) < self.OR_END or _t(last["end"]) > self.LAST_ENTRY:
@@ -348,34 +340,30 @@ class ORBBreakoutStrategy(_PlanStrategy):
         if not (self.MIN_WIDTH <= width <= self.MAX_WIDTH):
             return None
 
-        c, prev_c = last["close"], bars[-2]["close"]
-        up = c > or_high and prev_c <= or_high and self._allowed(Direction.BUY)
-        down = c < or_low and prev_c >= or_low and self._allowed(Direction.SELL)
-        if not (up or down) or not self._volume_ok(last):
+        if not _continuous(bars, 2):
             return None
-        if up:
-            target = or_high + width
-            stop = round(or_high - self.STOP_INSIDE_FRAC * width, 2)
-            plan = ExitPlan(strategy=self.name, side="BUY", spot_entry=c, spot_stop=stop,
-                            spot_target=round(target, 2),
-                            breakeven_trigger=round(c + self.BREAKEVEN_FRAC * (target - c), 2),
-                            time_stop_minutes=self.TIME_STOP_MINUTES)
-            return self._plan_signal(
-                Direction.BUY, c, indicators,
-                f"ORB up: close={c:.1f} > OR high={or_high:.1f} width={width:.1f} "
-                f"target={target:.1f} stop={stop:.1f}", plan)
-        if down:
-            target = or_low - width
-            stop = round(or_low + self.STOP_INSIDE_FRAC * width, 2)
-            plan = ExitPlan(strategy=self.name, side="SELL", spot_entry=c, spot_stop=stop,
-                            spot_target=round(target, 2),
-                            breakeven_trigger=round(c - self.BREAKEVEN_FRAC * (c - target), 2),
-                            time_stop_minutes=self.TIME_STOP_MINUTES)
-            return self._plan_signal(
-                Direction.SELL, c, indicators,
-                f"ORB down: close={c:.1f} < OR low={or_low:.1f} width={width:.1f} "
-                f"target={target:.1f} stop={stop:.1f}", plan)
-        return None
+        c, prev_c = last["close"], bars[-2]["close"]
+        if prev_c <= or_high < c:
+            direction, edge, sign = Direction.BUY, or_high, 1
+        elif prev_c >= or_low > c:
+            direction, edge, sign = Direction.SELL, or_low, -1
+        else:
+            return None
+        if not self._allowed(direction) or not self._volume_ok(last):
+            return None
+
+        target = edge + sign * width
+        stop = round(edge - sign * self.STOP_INSIDE_FRAC * width, 2)
+        plan = ExitPlan(
+            strategy=self.name, side=direction.value, spot_entry=c, spot_stop=stop,
+            spot_target=round(target, 2), invalidation_level=edge,
+            breakeven_trigger=round(c + self.BREAKEVEN_FRAC * (target - c), 2),
+            time_stop_minutes=self.TIME_STOP_MINUTES,
+        )
+        return self._plan_signal(
+            direction, c, indicators,
+            f"ORB {direction.value}: close={c:.1f} edge={edge:.1f} width={width:.1f} "
+            f"target={target:.1f} stop={stop:.1f}", plan)
 
 
 # ─── 3. Supertrend + EMA crossover (1-min momentum flip) ─────────────────────
@@ -429,7 +417,7 @@ class SupertrendEMAStrategy(_PlanStrategy):
         if self._roll_day():
             self._trades_today, self._last_exit_at = 0, None
         bars = self._bars(candles)
-        if len(bars) < 40 or not self._new_bar(bars):
+        if len(bars) < 40 or not self._new_bar(bars, candles):
             return None
         if self.open_positions or self._trades_today >= self.MAX_TRADES:
             return None
@@ -441,15 +429,20 @@ class SupertrendEMAStrategy(_PlanStrategy):
         # app.strategies.indicators, whose package __init__ imports this module.
         from app.services.trading.regime_indicators import compute_adx
 
-        h, l, c, st = self._series(bars)
+        c = np.array([b["close"] for b in bars])
         e5, e13 = ema(c, 5), ema(c, 13)
-        adx = compute_adx(h, l, c, 14)
         t = len(bars) - 1
+        look = range(t - self.CROSS_WINDOW, t + 1)
+        # A cross is mandatory. Skip the more expensive indicators if the
+        # EMAs stayed strictly on the same side throughout the window.
+        if all((e5[i] - e13[i]) * (e5[i - 1] - e13[i - 1]) > 0 for i in look):
+            return None
+        h, l, c, st = self._series(bars)
+        adx = compute_adx(h, l, c, 14)
         if adx is None or adx <= self.ADX_MIN or np.isnan(st.supertrend[t]) \
                 or np.isnan(e5[t - 5]) or np.isnan(e13[t - 5]):
             return None
         d = st.direction
-        look = range(t - 2 * self.CROSS_WINDOW, t + 1)
 
         for side, sgn, direction in (("BUY", 1, Direction.BUY), ("SELL", -1, Direction.SELL)):
             if d[t] != sgn or not (sgn * (e5[t] - e13[t]) > 0):
@@ -459,6 +452,8 @@ class SupertrendEMAStrategy(_PlanStrategy):
             cross = self._last_event(look, lambda i: sgn * (e5[i] - e13[i]) > 0
                                      and sgn * (e5[i - 1] - e13[i - 1]) <= 0)
             if flip is None or cross is None or abs(flip - cross) > self.CROSS_WINDOW:
+                continue
+            if not _continuous(bars, t - min(flip, cross) + 2):
                 continue
             if max(flip, cross) != t:      # fire on the confirmation candle only
                 continue
@@ -535,7 +530,7 @@ class FirstCandleBreakoutStrategy(_PlanStrategy):
         if self._roll_day():
             self._taken = set()
         bars = resample(candles, self.BAR_MINUTES)       # today only
-        if len(bars) < 2 or not self._new_bar(bars) or self.open_positions:
+        if len(bars) < 2 or not self._new_bar(bars, candles) or self.open_positions:
             return None
         first, last = bars[0], bars[-1]
         if _t(first["start"]) != dtime(9, 15) or _t(last["end"]) > self.LAST_BAR_END:
@@ -545,14 +540,19 @@ class FirstCandleBreakoutStrategy(_PlanStrategy):
         c = last["close"]
         if rng <= 0:
             return None
-        if c > hi + self.BUFFER_PTS and Direction.BUY not in self._taken:
+        if first["start"].date() != last["start"].date() or not _continuous(bars, 2):
+            return None
+        previous_close = bars[-2]["close"]
+        if previous_close <= hi + self.BUFFER_PTS < c and Direction.BUY not in self._taken:
             plan = self._exit_plan("BUY", c, round(max(lo, c - self.MAX_STOP_PTS), 2),
                                    round(c + self.TARGET_RANGE_MULT * rng, 2), last)
+            plan.invalidation_level = hi
             return self._plan_signal(Direction.BUY, c, indicators,
                                      f"09:15 candle {lo:.1f}-{hi:.1f} broken up: close={c:.1f}", plan)
-        if c < lo - self.BUFFER_PTS and Direction.SELL not in self._taken:
+        if previous_close >= lo - self.BUFFER_PTS > c and Direction.SELL not in self._taken:
             plan = self._exit_plan("SELL", c, round(min(hi, c + self.MAX_STOP_PTS), 2),
                                    round(c - self.TARGET_RANGE_MULT * rng, 2), last)
+            plan.invalidation_level = lo
             return self._plan_signal(Direction.SELL, c, indicators,
                                      f"09:15 candle {lo:.1f}-{hi:.1f} broken down: close={c:.1f}", plan)
         return None
@@ -573,9 +573,12 @@ class FirstCandleBreakoutStrategy(_PlanStrategy):
     def candle_exit(self, plan, candles, indicators) -> Optional[str]:
         """ATR chandelier: every completed 1-min candle not yet seen."""
         if not plan.trail_atr:
-            return None
+            return super().candle_exit(plan, candles, indicators)
         bars = resample(candles, 1)
+        completed = {b["end"] for b in resample(candles, 5)} if plan.invalidation_level is not None else set()
         for i in _new_bars(plan, bars):
+            if bars[i]["end"] in completed and xp.breached(plan.side, bars[i]["close"], plan.invalidation_level):
+                return xp.SETUP_FAILED
             xp.chandelier_update(plan, bars[i]["high"], bars[i]["low"])
         return None
 
@@ -607,10 +610,14 @@ class EMARSIPullback15mStrategy(_PlanStrategy):
 
     async def evaluate(self, candles, indicators) -> Optional[SignalEvent]:
         bars = self._bars(candles)                        # multi-day history
-        if len(bars) < 30 or not self._new_bar(bars) or self.open_positions:
+        if len(bars) < 30 or not self._new_bar(bars, candles) or self.open_positions:
             return None
         last = bars[-1]
-        if not _in_windows(_t(last["end"]), (self.WINDOW,)):
+        if params().forward_trio:
+            if self.underlying != "NIFTY" or not self.WINDOW[0] <= _t(last["end"]) <= dtime(14, 15):
+                return None
+        elif (params().ema_rsi_morning_only and _t(last["end"]) >= dtime(11, 30)
+              or not _in_windows(_t(last["end"]), (self.WINDOW,))):
             return None
         cl = np.array([b["close"] for b in bars])
         e9, e21, r = ema(cl, 9), ema(cl, 21), rsi(cl, 14)
@@ -630,7 +637,10 @@ class EMARSIPullback15mStrategy(_PlanStrategy):
             if not crossed:
                 continue
             k = hit[-1]
-            stop = bars[k]["low"] if sgn > 0 else bars[k]["high"]
+            if not _continuous(bars, t - k + 1):
+                continue
+            swing = bars[k:t + 1]
+            stop = min(b["low"] for b in swing) if sgn > 0 else max(b["high"] for b in swing)
             risk = sgn * (c - stop)
             if risk <= 0:
                 continue
@@ -639,13 +649,19 @@ class EMARSIPullback15mStrategy(_PlanStrategy):
                 plan = ExitPlan(strategy=self.name, side=side, spot_entry=c, spot_stop=round(stop, 2),
                                 last_bar_start=(last["end"] - timedelta(
                                     minutes=self.TRAIL_BAR_MINUTES)).isoformat())
+                if params().pair_confirmation:
+                    plan = aligned_pullback(plan, candles, self.history or candles,
+                                            forward_trio=params().forward_trio)
+                    if plan is None:
+                        continue
             else:
                 plan = ExitPlan(strategy=self.name, side=side, spot_entry=c, spot_stop=round(stop, 2),
                                 spot_t1=round(c + sgn * risk, 2),
                                 spot_target=round(c + sgn * 2 * risk, 2), exit_at=self.EXIT_AT)
+            note = ", 5m Supertrend and close confirmed" if params().pair_confirmation else ""
             return self._plan_signal(direction, c, indicators,
                                      f"15m EMA9/21 trend, RSI {r[k]:.1f} pullback, close {c:.1f} "
-                                     f"across EMA9 {e9[t]:.1f}", plan)
+                                     f"across EMA9 {e9[t]:.1f}{note}", plan)
         return None
 
     def candle_exit(self, plan, candles, indicators) -> Optional[str]:
@@ -724,10 +740,12 @@ class PivotBounceStrategy(_PlanStrategy):
         if self._roll_day():
             self._used = set()
         bars = resample(candles, self.BAR_MINUTES)       # today only
-        if len(bars) < 3 or not self._new_bar(bars) or self.open_positions:
+        if len(bars) < 3 or not self._new_bar(bars, candles) or self.open_positions:
             return None
         last, prev = bars[-1], bars[-2]
         if not _in_windows(_t(last["end"]), (self.WINDOW,)):
+            return None
+        if not _continuous(bars, 2):
             return None
         pv = self.pivots()
         if pv is None:
@@ -736,10 +754,10 @@ class PivotBounceStrategy(_PlanStrategy):
         ladder = [("S1", pv["S1"]), ("PP", pv["PP"]), ("R1", pv["R1"])]
         for i, (lvl_name, lvl) in enumerate(ladder[:2]):                 # CE at S1 / PP
             key = ("BUY", lvl_name)
-            if (key not in self._used and prev["close"] > lvl and l <= lvl < c and c > o):
+            if (key not in self._used and prev["close"] > lvl and lvl - self.STOP_PTS < l <= lvl < c and c > o):
                 target = ladder[i + 1][1]
                 plan = ExitPlan(strategy=self.name, side="BUY", spot_entry=c,
-                                spot_stop=round(lvl - self.STOP_PTS, 2), spot_target=target,
+                                spot_stop=round(lvl - self.STOP_PTS, 2), spot_target=target, invalidation_level=lvl,
                                 exit_at=self.EXIT_AT)
                 sig = self._plan_signal(Direction.BUY, c, indicators,
                                         f"bounce at {lvl_name} {lvl:.1f}, close {c:.1f}", plan)
@@ -748,10 +766,10 @@ class PivotBounceStrategy(_PlanStrategy):
                 return sig
         for i, (lvl_name, lvl) in ((2, ladder[2]), (1, ladder[1])):        # PE at R1 / PP
             key = ("SELL", lvl_name)
-            if (key not in self._used and prev["close"] < lvl and h >= lvl > c and c < o):
+            if (key not in self._used and prev["close"] < lvl and lvl + self.STOP_PTS > h >= lvl > c and c < o):
                 target = ladder[i - 1][1]
                 plan = ExitPlan(strategy=self.name, side="SELL", spot_entry=c,
-                                spot_stop=round(lvl + self.STOP_PTS, 2), spot_target=target,
+                                spot_stop=round(lvl + self.STOP_PTS, 2), spot_target=target, invalidation_level=lvl,
                                 exit_at=self.EXIT_AT)
                 sig = self._plan_signal(Direction.SELL, c, indicators,
                                         f"rejection at {lvl_name} {lvl:.1f}, close {c:.1f}", plan)
@@ -767,7 +785,9 @@ class MomentumBurstStrategy(_PlanStrategy):
     """Three consecutive green 5-min candles, each closing above the previous
     candle's high, the last above EMA 20, with 5-min ATR(14) > 15 pts (mirror
     for PE). 09:30-13:30. Stop: the third candle's low (high). Target: 1.5 ×
-    ATR from entry. Fires on the first such candle of a burst only."""
+    ATR from entry. Fires on the first such candle of a burst only.
+    Optional momentum_2r tests a 20-point minimum stop distance at fill
+    with a 2R target, the third candle stop and session square-off."""
     name = StrategyName.MOMENTUM_BURST.value
     sl_pct = 0.20
     target_pct = 0.40
@@ -788,15 +808,16 @@ class MomentumBurstStrategy(_PlanStrategy):
         return True
 
     async def evaluate(self, candles, indicators) -> Optional[SignalEvent]:
+        if params().forward_trio and self.underlying != "NIFTY":
+            return None
         bars = self._bars(candles)                        # multi-day history (EMA / ATR warm-up)
-        if len(bars) < 25 or not self._new_bar(bars) or self.open_positions:
+        if len(bars) < 25 or not self._new_bar(bars, candles) or self.open_positions:
             return None
         last = bars[-1]
         if not _in_windows(_t(last["end"]), (self.WINDOW,)):
             return None
-        today = [i for i, b in enumerate(bars) if b["start"].date() == trading_day()]
         t = len(bars) - 1
-        if len(today) < 4:                                # the 3 candles + the one before, today
+        if not _continuous(bars, 4):                                # the 3 candles + the one before, today
             return None
         cl = np.array([b["close"] for b in bars])
         hi = np.array([b["high"] for b in bars])
@@ -809,11 +830,24 @@ class MomentumBurstStrategy(_PlanStrategy):
         for side, sgn, direction in (("BUY", 1, Direction.BUY), ("SELL", -1, Direction.SELL)):
             if not (self._burst(bars, t, sgn) and sgn * (c - e20[t]) > 0):
                 continue
-            if self._burst(bars, t - 1, sgn):            # already a burst a bar ago: not fresh
+            if _continuous(bars, 5) and self._burst(bars, t - 1, sgn):            # already a burst a bar ago: not fresh
                 continue
             stop = last["low"] if sgn > 0 else last["high"]
+            if params().momentum_2r:
+                risk = sgn * (c - stop)
+                plan = ExitPlan(strategy=self.name, side=side, spot_entry=c, spot_stop=round(stop, 2),
+                                spot_target=round(c + sgn * 2 * risk, 2), target_r=2.0, min_spot_risk=20.0)
+                if params().pair_confirmation:
+                    plan = midday_burst(plan, candles)
+                    if plan is None:
+                        continue
+                    return self._plan_signal(direction, c, indicators,
+                                             f"Midday burst 2.5R, exit by {plan.exit_at}, ATR {a[t]:.1f}", plan)
+                return self._plan_signal(direction, c, indicators,
+                                         f"3-candle burst 2R paper test, close {c:.1f}, ATR {a[t]:.1f}", plan)
             plan = ExitPlan(strategy=self.name, side=side, spot_entry=c, spot_stop=round(stop, 2),
                             spot_target=round(c + sgn * self.TARGET_ATR_MULT * float(a[t]), 2),
+                            invalidation_level=bars[t - 1]["high" if sgn > 0 else "low"],
                             exit_at=self.EXIT_AT)
             return self._plan_signal(direction, c, indicators,
                                      f"3-candle burst {'up' if sgn > 0 else 'down'}, close {c:.1f}, "
@@ -848,7 +882,7 @@ class _OncePerDay(_PlanStrategy):
 
     def _ready(self, candles) -> Optional[list[dict]]:
         bars = self._bars(candles)
-        if not bars or not self._new_bar(bars) or self.open_positions \
+        if not bars or not self._new_bar(bars, candles) or self.open_positions \
                 or self._traded_day == trading_day():
             return None
         return bars
@@ -859,15 +893,15 @@ class _Trail5(_OncePerDay):
 
     def candle_exit(self, plan, candles, indicators) -> Optional[str]:
         bars = self._bars(candles)
-        if len(bars) < self.ST_PERIOD + 5:
-            return None
         new = _new_bars(plan, bars)
         if not new:
             return None
-        st = supertrend(_arr(bars, "high"), _arr(bars, "low"), _arr(bars, "close"),
-                        self.ST_PERIOD, self.ST_MULT)
+        st = (supertrend(_arr(bars, "high"), _arr(bars, "low"), _arr(bars, "close"),
+                         self.ST_PERIOD, self.ST_MULT) if len(bars) >= self.ST_PERIOD + 5 else None)
         for i in new:
-            if np.isnan(st.supertrend[i]):
+            if xp.breached(plan.side, bars[i]["close"], plan.invalidation_level):
+                return xp.SETUP_FAILED
+            if st is None or np.isnan(st.supertrend[i]):
                 continue
             if int(st.direction[i]) == plan.sign:
                 plan.breakeven_done = True                 # trail armed
@@ -897,7 +931,7 @@ class CPRVWAP(_Trail5):
 
     async def evaluate(self, candles, indicators):
         bars = resample(candles, 5)                        # today only
-        if len(bars) < 3 or not self._new_bar(bars) or self.open_positions \
+        if len(bars) < 3 or not self._new_bar(bars, candles) or self.open_positions \
                 or self._traded_day == trading_day() or self.prev_session_problem():
             return None
         last = bars[-1]
@@ -916,12 +950,14 @@ class CPRVWAP(_Trail5):
         c = last["close"]
         for side, sgn, direction in SIDES:
             level, stop = (top, bottom) if sgn > 0 else (bottom, top)
-            if sgn * (c - level) > 0 and sgn * (c - vw) > 0:
+            if (_continuous(bars, 2) and sgn * (bars[-2]["close"] - level) <= 0
+                    and sgn * (c - level) > 0 and sgn * (c - vw) > 0):
                 # the day's first break only, whichever side and whatever the
                 # gates then do with it: the tested rule. A refused call (puts
                 # only) must not leave the day open for a later put.
                 self._traded_day = trading_day()
-                plan = ExitPlan(strategy=self.name, side=side, spot_entry=c, spot_stop=round(stop, 2))
+                plan = ExitPlan(strategy=self.name, side=side, spot_entry=c, spot_stop=round(stop, 2),
+                                invalidation_level=level)
                 return self._plan_signal(direction, c, indicators,
                                          f"narrow CPR {bottom:.1f}-{top:.1f} broken {side} with VWAP "
                                          f"{vw:.1f}, close {c:.1f}", plan)
@@ -930,8 +966,8 @@ class CPRVWAP(_Trail5):
 
 # ─── Registry ─────────────────────────────────────────────────────────────────
 
-def build_strategies(underlying: str = "NIFTY") -> list[BaseStrategy]:
-    """Instantiate the strategies for *underlying* (NIFTY only — the rules are in NIFTY points)."""
+def build_original_strategies(underlying: str = "NIFTY") -> list[BaseStrategy]:
+    """The original eight, in historical replay order."""
     if underlying not in SUPPORTED_UNDERLYINGS:
         return []
     return [
@@ -944,6 +980,16 @@ def build_strategies(underlying: str = "NIFTY") -> list[BaseStrategy]:
         MomentumBurstStrategy(underlying),
         CPRVWAP(underlying),
     ]
+
+
+def build_strategies(underlying: str = "NIFTY") -> list[BaseStrategy]:
+    """Include historical implementations for old positions and explicit replays."""
+    from app.strategies.replacements import AfternoonContinuation, FailedGapDown, LowerHigh, PriorCloseLoss
+    original = build_original_strategies(underlying)
+    if not original:
+        return []
+    return original + [cls(underlying) for cls in
+                       (FailedGapDown, AfternoonContinuation, LowerHigh, PriorCloseLoss)]
 
 
 # Re-exported for compatibility; the canonical tuple lives in app.strategies.names.

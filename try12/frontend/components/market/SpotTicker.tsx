@@ -1,11 +1,11 @@
 "use client";
 import { useQuery } from "@tanstack/react-query";
-import { getCandles, getTick } from "@/lib/api";
-import { queryKeys } from "@/lib/queryKeys";
-import { useMarketStore, selectTick } from "@/lib/store";
+import { getCandles } from "@/lib/api";
+import { useSpotQuote } from "@/hooks/useSpotQuote";
+import { useMarketStore } from "@/lib/store";
 import { formatIst } from "@/lib/time";
 import { cn } from "@/lib/utils";
-import { useTickFeed, type TickSocketStatus } from "@/hooks/useTickFeed";
+
 import { useHydrated } from "@/hooks/useHydrated";
 import { useStickyQueryError } from "@/hooks/useStickyQueryError";
 import { PriceText, DeltaText } from "@/components/ui/PriceText";
@@ -18,15 +18,6 @@ const SPOTS = [
   { token: "26009", label: "BANK NIFTY" },
 ] as const;
 
-const SOCKET_TEXT: Record<TickSocketStatus, string> = {
-  idle: "", connecting: "connecting…", live: "live", reconnecting: "feed disconnected — reconnecting", down: "feed disconnected",
-};
-
-/** Tick `ts` is the backend's naive-UTC received_at; mark it UTC so the browser zone never applies. */
-function utcIso(ts: string): string {
-  return /([zZ]|[+-]\d{2}:?\d{2})$/.test(ts) ? ts : `${ts}Z`;
-}
-
 /** High and low of the newest trading day in *candles* (timestamps carry their own offset). */
 function todayRange(candles?: Candle[]): { high: number; low: number } | null {
   if (!candles?.length) return null;
@@ -38,17 +29,8 @@ function todayRange(candles?: Candle[]): { high: number; low: number } | null {
 
 function SpotCard({ token, label }: { token: string; label: string }) {
   const hydrated = useHydrated();
-  const socket = useTickFeed(token);
-  const live = useMarketStore(selectTick(token));
-  // Last cached tick from Redis (GET /market/tick) until the socket delivers one — so the card shows
-  // the real last value outside market hours instead of a permanent skeleton.
-  const snap = useQuery({
-    queryKey: queryKeys.tick(token),
-    queryFn: () => getTick(token),
-    refetchInterval: live ? false : 15_000,
-  });
+  const { tick, snap, socket, time, fresh, open } = useSpotQuote(token);
   const snapErr = useStickyQueryError(snap);
-  const tick = live ?? snap.data;
   const dimmed = socket === "reconnecting" || socket === "down";
   // Index ticks carry high/low = 0 (the feed's LTP mode), so the day's range comes from
   // today's 1-min candles instead.
@@ -59,11 +41,13 @@ function SpotCard({ token, label }: { token: string; label: string }) {
   });
   const dayRange = todayRange(candles.data);
 
-  const ltp = typeof tick?.ltp === "number" ? tick.ltp : null;
+  const last = candles.data?.at(-1);
+  const useClose = !!last && !fresh;
+  const ltp = useClose ? last.close : tick?.ltp ?? null;
   // Index ticks in LTP mode carry high/low = 0: show "—", not a zero price.
-  const high = typeof tick?.high === "number" && tick.high > 0 ? tick.high : dayRange?.high ?? null;
-  const low  = typeof tick?.low === "number" && tick.low > 0 ? tick.low : dayRange?.low ?? null;
-  const prevClose = typeof tick?.close === "number" && tick.close > 0 ? tick.close : null;
+  const high = !useClose && typeof tick?.high === "number" && tick.high > 0 ? tick.high : dayRange?.high ?? null;
+  const low  = !useClose && typeof tick?.low === "number" && tick.low > 0 ? tick.low : dayRange?.low ?? null;
+  const prevClose = !useClose && typeof tick?.close === "number" && tick.close > 0 ? tick.close : null;
   const change = ltp !== null && prevClose !== null ? ltp - prevClose : null;
   const pct = change !== null && prevClose ? (change / prevClose) * 100 : null;
 
@@ -72,32 +56,44 @@ function SpotCard({ token, label }: { token: string; label: string }) {
       aria-label={`${label} spot`}
       data-testid={`spot-${token}`}
       data-socket={socket}
-      className={cn("panel flex min-w-[260px] flex-1 items-center gap-5 px-4 py-3 sm:flex-none", dimmed && "opacity-60")}
+      className={cn("panel flex min-w-0 items-center gap-2 px-3 py-3 lg:px-5", dimmed && "opacity-60")}
     >
       <div className="min-w-0">
         <div className="text-micro font-semibold uppercase tracking-wider text-text-3">{label}</div>
         <div aria-live="polite" aria-atomic="true" className="mt-0.5">
-          {!hydrated || (ltp === null && !snapErr.isError) ? (
+          {!hydrated || (ltp === null && (snap.isPending || candles.isPending)) ? (
             <div role="status" className="shimmer h-7 w-32"><span className="sr-only">Loading {label}…</span></div>
           ) : ltp === null ? (
-            <ErrorState compact error={snapErr.error} onRetry={() => void snap.refetch()} />
+            snapErr.isError || candles.isError
+              ? <ErrorState compact error={snapErr.error ?? candles.error} onRetry={() => { void snap.refetch(); void candles.refetch(); }} />
+              : <span className="text-text-2">Waiting for quote</span>
           ) : (
-            <PriceText value={ltp} className={cn("text-hero-lg font-bold leading-none", change !== null && change < 0 ? "text-down" : change !== null && change > 0 ? "text-up" : "text-text-1")} />
+            <PriceText value={ltp} className={cn("text-[21px] lg:text-[26px] font-semibold leading-none", change !== null && change < 0 ? "text-down" : change !== null && change > 0 ? "text-up" : "text-text-1")} />
           )}
         </div>
       </div>
 
+      {hydrated && ltp !== null && high !== null && low !== null && high > low && (
+        <div className="mx-auto hidden w-[26%] min-[1140px]:block" aria-label="Price within session range">
+          <div className="mb-2 flex justify-between text-[11px] text-text-3"><span>Low</span><span>High</span></div>
+          <div className="relative h-1 rounded-full bg-border">
+            <span className="absolute top-1/2 h-3 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-accent ring-2 ring-surface"
+              style={{ left: Math.min(100, Math.max(0, (ltp - low) * 100 / (high - low))) + "%" }} />
+          </div>
+        </div>
+      )}
       {hydrated && ltp !== null && (
-        <div className="ml-auto text-right">
+        <div className="ml-auto shrink-0 text-right">
           <div className="flex items-center justify-end gap-2 text-body font-semibold">
-            <DeltaText value={change} />
-            <DeltaText value={pct} suffix="%" noGlyph />
+            {useClose ? <span className="text-table text-text-2">Last candle</span> :
+              <><DeltaText value={change} /><DeltaText value={pct} suffix="%" noGlyph /></>}
           </div>
           <div className="mt-0.5 font-mono text-micro text-text-3">
             H <PriceText value={high} className="text-text-2" /> · L <PriceText value={low} className="text-text-2" />
           </div>
           <div className="mt-0.5 text-micro text-text-3">
-            {live || dimmed ? SOCKET_TEXT[socket] : `last snapshot${tick?.ts ? ` ${formatIst(utcIso(tick.ts))}` : ""}`}
+            {useClose ? formatIst(last.timestamp, { withDate: true, seconds: false }) + " IST"
+              : (fresh ? "Tick · " : "Snapshot · ") + formatIst(time || null, { withDate: !fresh }) + " IST"}
           </div>
         </div>
       )}
@@ -118,9 +114,9 @@ export function SpotTicker() {
   const hydrated = useHydrated();
   const chip = FEED_CHIP[hydrated ? feedStatus : "unknown"];
   return (
-    <div className="flex flex-wrap items-center gap-3">
+    <div className="grid grid-cols-1 items-center gap-3 md:grid-cols-2">
       {SPOTS.map((s) => <SpotCard key={s.token} token={s.token} label={s.label} />)}
-      <div className="ml-auto" data-testid="tick-feed-chip" data-feed-status={hydrated ? feedStatus : "unknown"}>
+      <div className={cn("md:col-span-2", chip.status === "live" && "sr-only")} data-testid="tick-feed-chip" data-feed-status={hydrated ? feedStatus : "unknown"}>
         <ConnectionChip
           status={chip.status}
           label={chip.label}

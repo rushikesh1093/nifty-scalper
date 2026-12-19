@@ -29,7 +29,7 @@ import type { RunDetail } from "@/types/backtest";
 // the server resolved, and the per-trade queries are only issued when per_trade_available.
 
 const BACK = (
-  <Link href="/backtest" className="text-table text-text-2 underline decoration-border-2 underline-offset-2 hover:text-text-1">
+  <Link href="/backtest/advanced" className="text-table text-text-2 underline decoration-border-2 underline-offset-2 hover:text-text-1">
     ← Back to runs
   </Link>
 );

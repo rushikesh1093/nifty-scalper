@@ -66,6 +66,13 @@ class Settings(BaseSettings):
     BANKNIFTY_TOKEN: str = "26009"      # NSE BankNifty spot token
     VIX_TOKEN: str = "26017"            # India VIX token on NSE
 
+    # Optional paper variants, read at startup. Offline replays have their own parameters.
+    PAPER_MOMENTUM_2R: bool = False
+    PAPER_EMA_RSI_MORNING_ONLY: bool = False
+    PAPER_FORWARD_TRIO: bool = False
+    PAPER_PAIR_CONFIRMATION: bool = False
+    PAPER_MAX_RISK_PER_TRADE_PCT: float = 12.5
+
     # Expiry-day iron fly paper trading (app/services/trading/iron_fly.py): a
     # separate paper book; False stops it opening new spreads.
     IRON_FLY_PAPER_ENABLED: bool = True

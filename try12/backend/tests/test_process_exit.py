@@ -22,9 +22,9 @@ ISOLATION = {
 def _run(tmp_path, scenario):
     env = dict(os.environ, **ISOLATION)
     proc = subprocess.run(
-        [sys.executable, "-m", "tests.startup_exit_app", "--db", str(tmp_path / "s.db"),
+        [sys.executable, "-X", "utf8", "-m", "tests.startup_exit_app", "--db", str(tmp_path / "s.db"),
          "--scenario", scenario],
-        cwd=str(BACKEND), env=env, capture_output=True, text=True, timeout=90)
+        cwd=str(BACKEND), env=env, capture_output=True, encoding="utf-8", timeout=90)
     return proc.returncode, proc.stdout + proc.stderr
 
 

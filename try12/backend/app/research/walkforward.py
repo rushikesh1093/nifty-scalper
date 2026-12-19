@@ -180,11 +180,15 @@ def classify_status(oos: dict, in_sample_exp: Optional[float], folds_traded: int
     if n == 0:
         return "INSUFFICIENT_EVIDENCE", ["no out-of-sample trades (stood aside every month)"]
     if exp is not None and exp <= 0:
-        if ci[1] is not None and ci[1] < 0 or n >= crit.min_trades:
+        # Resampling a single losing session always produces a negative interval.
+        # Require the configured sample size before classifying a strategy as losing.
+        if n >= crit.min_trades:
             if in_sample_exp is not None and in_sample_exp > 0:
                 return "OVERFIT", [f"in-sample {in_sample_exp:+.3f}R, out-of-sample {exp:+.3f}R (n={n})"]
             return "DISABLED_FOR_RESEARCH", [f"out-of-sample {exp:+.3f}R (n={n}, CI {ci})"]
-        return "INSUFFICIENT_EVIDENCE", [f"out-of-sample {exp:+.3f}R on only {n} trades"]
+        return "INSUFFICIENT_EVIDENCE", [
+            f"out-of-sample {exp:+.3f}R on {n} trades < {crit.min_trades} required"
+        ]
     if n < crit.min_trades:
         why.append(f"{n} trades < {crit.min_trades}")
     if oos.get("sessions", 0) < crit.min_sessions:

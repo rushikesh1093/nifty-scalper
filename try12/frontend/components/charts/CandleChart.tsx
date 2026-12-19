@@ -11,7 +11,9 @@ import { getPositions } from "@/lib/tradingApi";
 import { queryKeys } from "@/lib/queryKeys";
 import { useMarketStore, selectTick } from "@/lib/store";
 import { getChartTheme, themeColor } from "@/lib/chartTheme";
-import { formatIst } from "@/lib/time";
+import { formatIst, isExchangeOpenIst } from "@/lib/time";
+import { useNow } from "@/hooks/useNow";
+import { tickTime } from "@/hooks/useSpotQuote";
 import { cn, formatPrice } from "@/lib/utils";
 import { useTickFeed } from "@/hooks/useTickFeed";
 import { useLevels } from "@/hooks/useLevels";
@@ -168,7 +170,7 @@ export function CandleChart() {
   const strike       = isIndex ? undefined : optionChain?.strikes.find((s) => s.token === displayToken);
   const title        = isIndex ? `${INDEX_LABEL[underlying]} · spot` : strike?.symbol ?? `Token ${displayToken}`;
 
-  const [showLevels, setShowLevels] = useState(true);
+  const [showLevels, setShowLevels] = useState(false);
 
   // ── Data ────────────────────────────────────────────────────────────────────
   const candlesQ = useQuery({
@@ -185,7 +187,11 @@ export function CandleChart() {
     refetchInterval: 5_000,
   });
   useTickFeed(displayToken);
-  const liveTick = useMarketStore(selectTick(displayToken));
+  const currentTick = useMarketStore(selectTick(displayToken));
+  const now = useNow(5000);
+  const received = tickTime(currentTick);
+  const liveTick = now && received && isExchangeOpenIst(now) && isExchangeOpenIst(new Date(received))
+    && Math.abs(now.getTime() - received) <= 60000 ? currentTick : undefined;
 
   // ── Chart objects (refs; nulled in cleanup, guarded by `disposed`) ──────────
   const containerRef = useRef<HTMLDivElement>(null);
@@ -365,7 +371,7 @@ export function CandleChart() {
     const ltp = liveTick?.ltp;
     if (typeof ltp !== "number" || !Number.isFinite(ltp) || ltp <= 0) return;
     const step = INTERVAL_SECONDS[timeframe];
-    const bucket = Math.floor(Date.now() / 1000 / step) * step;
+    const bucket = Math.floor(received / 1000 / step) * step;
     if (bucket < last.time) return;
     const next: ReadoutBar = bucket === last.time
       ? { ...last, high: Math.max(last.high, ltp), low: Math.min(last.low, ltp), close: ltp }
@@ -377,7 +383,7 @@ export function CandleChart() {
     } catch (e) {
       console.error("[chart] live update rejected", e);
     }
-  }, [liveTick, seriesKey, timeframe, chartEpoch]);
+  }, [liveTick, received, seriesKey, timeframe, chartEpoch]);
 
   // Backend S/R levels → price lines, diffed by source|price. Index chart only.
   const levels = levelsQ.data;
@@ -389,8 +395,8 @@ export function CandleChart() {
     publishTitles();
   }, [levels, isIndex, showLevels, spotToken, timeframe, chartEpoch, publishTitles]);
 
-  // Spot line (index chart only), updated in place from the live tick, else the levels payload's spot.
-  const spotPrice = isIndex ? (liveTick?.ltp ?? (levels?.token === spotToken ? levels.spot : null)) : null;
+  // A saved levels snapshot is not a live quote.
+  const spotPrice = isIndex ? liveTick?.ltp : null;
   useEffect(() => {
     const candle = candleRef.current;
     if (disposedRef.current || !candle) return;
@@ -524,11 +530,11 @@ export function CandleChart() {
 
         <div className="flex flex-wrap items-center justify-between gap-2 text-micro text-text-3">
           <span>
-            {state === "ready" && !hasVolume && (isIndex ? "Volume not published for index instruments." : "No volume reported for these bars.")}
+            {state === "ready" && !hasVolume && !isIndex && "No volume reported for these bars."}
           </span>
           <span>
             {isIndex
-              ? "S/R lines: red resistance · green support · amber pivot; solid structural, dashed swing; width = strength."
+              ? (showLevels ? "Red resistance · Green support · Amber pivot" : "")
               : "S/R levels are index levels — listed beside the chart, not drawn on the option's price scale."}
           </span>
         </div>

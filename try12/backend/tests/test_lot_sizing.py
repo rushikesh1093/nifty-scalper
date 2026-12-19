@@ -45,6 +45,28 @@ def _rows(Session, model):
     return run(_all())
 
 
+@pytest.mark.parametrize("spot,reason", [(None, "TICK_UNAVAILABLE"), (22590, "PLAN_EXPIRED"),
+                                          (22620, "PLAN_EXPIRED"), (22602, None)])
+def test_plan_is_checked_against_spot_after_selection(wired, monkeypatch, spot, reason):
+    from app.services.trading.exit_plan import ExitPlan
+
+    async def current_spot(underlying):
+        return spot
+
+    stub_select(monkeypatch, fake_candidate(ltp=40.0, lot_size=65))
+    monkeypatch.setattr(paper_engine, "_spot_price", current_spot)
+    signal = make_signal()
+    signal.exit_plan = ExitPlan(signal.strategy_name, "BUY", 22600, 22590, spot_target=22620).to_dict()
+    assert run(paper_engine.handle_signal(signal)) is (reason is None)
+    if reason:
+        assert _rows(wired, NoTradeDecision)[-1].code == reason
+        assert not _rows(wired, PaperPosition)
+    else:
+        (position,) = _rows(wired, PaperPosition)
+        assert position.spot_entry == position.exit_plan["spot_entry"] == spot
+        assert _rows(wired, StrategySignal)[-1].exit_plan["spot_entry"] == 22600
+
+
 def test_unaffordable_lot_is_skipped(wired, monkeypatch):
     stub_select(monkeypatch, fake_candidate(ltp=700.0, lot_size=65))   # ₹45,500 per lot
     assert run(paper_engine.handle_signal(make_signal())) is False

@@ -13,10 +13,9 @@ import {
 } from "@/lib/time";
 import { useDiagnostics } from "@/hooks/useDiagnostics";
 import { useStickyQueryError } from "@/hooks/useStickyQueryError";
-import { RegimeStatus } from "@/components/regime/RegimeStatus";
 import { BackendStatusChip } from "@/components/market/BackendStatusChip";
 
-const CELL = "flex shrink-0 items-center gap-1.5 px-3 border-r border-border";
+const CELL = "flex shrink-0 items-center gap-1.5 px-2 sm:px-3 border-r border-border";
 
 function Dot({ className, pulse }: { className: string; pulse?: boolean }) {
   return <span aria-hidden="true" className={cn("h-1.5 w-1.5 shrink-0 rounded-full", className, pulse && "animate-pulse-soft")} />;
@@ -31,7 +30,7 @@ function Clock() {
     return () => clearInterval(id);
   }, []);
   return (
-    <span className="shrink-0 pl-3 font-mono text-table text-text-3">
+    <span className="hidden shrink-0 pl-3 sm:block font-mono text-table text-text-3">
       {time ?? "—"} IST
     </span>
   );
@@ -99,7 +98,7 @@ export function StatusBar() {
     <div
       role="region"
       aria-label="System status"
-      className="flex h-7 items-center overflow-x-auto whitespace-nowrap border-b border-border bg-surface-2 px-4 text-table"
+      className="flex min-h-9 flex-wrap items-center gap-y-2 whitespace-nowrap border-b border-border bg-surface-2 px-3 py-2 text-table sm:px-4"
     >
       {/* Exchange hours (09:15–15:30 IST) */}
       <div className={cn(CELL, "pl-0")} data-testid="market-chip">
@@ -117,7 +116,7 @@ export function StatusBar() {
 
       {/* Strategy signal window (label from diagnostics.session_window) */}
       <div
-        className={CELL}
+        className={cn(CELL, "hidden lg:flex")}
         data-testid="signal-window-chip"
         data-session-window={sessionWindowText ?? ""}
         title={diag.data?.session_window_note ?? "Strategy signal-generation window (fallback constants until diagnostics load)"}
@@ -145,14 +144,14 @@ export function StatusBar() {
           <>
             <Dot className={feedOk ? "bg-green" : "bg-red"} pulse={feedOk} />
             <span className={feedOk ? "text-green" : "text-red"}>
-              {feedOk ? `Live · ${subs} tokens` : "Feed Off"}
+              {feedOk ? `Feed · ${subs}` : "Feed Off"}
             </span>
           </>
         )}
       </div>
 
       {/* Broker */}
-      <div className={cn(CELL, "gap-2")} data-testid="broker-chip">
+      <div className={cn(CELL, "gap-1 sm:gap-2")} data-testid="broker-chip">
         {sessionErr.isError ? (
           <span className="text-text-3" title={errorMessage(sessionErr.error)}>Broker —</span>
         ) : session.data === undefined ? (
@@ -163,7 +162,7 @@ export function StatusBar() {
               <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z" />
             </svg>
             <span className="font-medium text-text-2">
-              <span className="sr-only">Broker logged in as </span>{session.data.client_code}
+              Broker<span className="hidden sm:inline"> online</span>
             </span>
           </>
         ) : (
@@ -181,8 +180,7 @@ export function StatusBar() {
         )}
       </div>
 
-      <RegimeStatus />
-      <BackendStatusChip />
+      <div className="max-sm:order-last max-sm:ml-auto"><BackendStatusChip /></div>
 
       <div className="flex-1" />
       <Clock />

@@ -42,13 +42,14 @@ from app.runtime.context import RunConfig, RuntimeContext, bind, unbind
 from app.services.replay.ports_impl import ReplayClock, ReplayTradingParams
 from app.services.trading import exit_plan as xp
 from app.strategies.base import Direction
+from app.strategies.indicators import vwap
 
 HISTORY_CANDLES = 500                     # strategy_runner reads 500 cached candles
 ASSUMED_DELTA = 0.5
 SQUARE_OFF = dtime(15, 15)
 ENTRY_CUTOFF = dtime(15, 5)               # square-off 15:15 - entry_cutoff_buffer_min 10
 BLACKOUT = ((dtime(11, 30), dtime(12, 15)),)
-EXECUTION_MODEL_VERSION = "spot-pessimistic-path-v1"
+EXECUTION_MODEL_VERSION = "spot-pessimistic-path-v2"
 
 
 @dataclass
@@ -63,7 +64,7 @@ class Trade:
     entry: float                            # spot open of the fill candle
     stop0: float
     target: Optional[float]
-    risk_pts: float                         # sign × (plan_entry − stop0), the plan's 1R
+    risk_pts: float                         # sign × (entry − stop0), the filled plan's 1R
     exit_time: str = ""
     exit_px: float = 0.0
     exit_reason: str = ""
@@ -122,12 +123,11 @@ def _path(c: dict, side: str) -> tuple[float, float, float, float]:
     return c["open"], c["high"], c["low"], c["close"]
 
 
-def _evaluates_at(strategy, k: int) -> bool:
-    """A strategy of BAR_MINUTES N can only see a new bar when k (candles
-    closed since 09:15) is a multiple of N; calling it in between is a no-op
-    in live (_new_bar), so the harness skips the call."""
+def _evaluates_at(strategy, close_dt: datetime) -> bool:
+    """Align to the session clock even if minutes are missing."""
     n = getattr(strategy, "BAR_MINUTES", 1) or 1
-    return k % n == 0
+    elapsed = close_dt.hour * 60 + close_dt.minute - (9 * 60 + 15)
+    return elapsed % n == 0
 
 
 def _prev_session_levels(prev: Session):
@@ -148,13 +148,13 @@ class _OpenPosition:
 
 def run_days(factory: Callable[[], object], sessions: list[Session], prev_tail: list[dict],
              prev_session: Optional[Session], variant: str,
-             feature_fn: Optional[Callable] = None) -> list[Trade]:
+             feature_fn: Optional[Callable] = None, *, params: Optional[TradingParams] = None) -> list[Trade]:
     """Run one strategy over consecutive *sessions*. *prev_tail* is the candle
     history before the first session (indicator warm-up); *prev_session* the
     session before it (pivot levels)."""
     strat = factory()
     clock = ReplayClock(datetime(2000, 1, 1, tzinfo=timezone.utc))
-    token = bind(research_context(clock))
+    token = bind(research_context(clock, params))
     trades: list[Trade] = []
     try:
         tail = list(prev_tail[-HISTORY_CANDLES:])
@@ -162,8 +162,8 @@ def run_days(factory: Callable[[], object], sessions: list[Session], prev_tail: 
         for sess in sessions:
             if getattr(strat, "NEEDS_PREV_SESSION", False):
                 clock.set(sess.candles[0]["timestamp"])
-                strat.set_prev_session(sess.day, _prev_session_levels(prior) if prior else None,
-                                       None if prior else "no previous session in the dataset")
+                levels = _prev_session_levels(prior) if prior and (sess.day - prior.day).days <= 4 else None
+                strat.set_prev_session(sess.day, levels, None if levels else "previous session unavailable")
             trades.extend(_run_session(strat, sess, tail, clock, variant, feature_fn))
             tail = (tail + sess.candles)[-HISTORY_CANDLES:]
             prior = sess
@@ -172,10 +172,16 @@ def run_days(factory: Callable[[], object], sessions: list[Session], prev_tail: 
     return trades
 
 
+def session_vwaps(candles):
+    return vwap(*(np.array([bar.get(key, 0) or 0 for bar in candles], dtype=float)
+                  for key in ("high", "low", "close", "volume")))
+
+
 def _run_session(strat, sess: Session, tail: list[dict], clock: ReplayClock, variant: str,
                  feature_fn) -> list[Trade]:
     candles = sess.candles
     n = len(candles)
+    session_vwap = session_vwaps(candles)
     out: list[Trade] = []
     pos: Optional[_OpenPosition] = None
     for k in range(1, n + 1):
@@ -184,6 +190,7 @@ def _run_session(strat, sess: Session, tail: list[dict], clock: ReplayClock, var
         clock.set(close_dt + timedelta(seconds=1))
         today = candles[:k]
         history = (tail + today)[-HISTORY_CANDLES:]
+        indicators = {"vwap": float(session_vwap[k - 1])}
 
         # 1. the position's path through the candle that just closed
         if pos is not None and k - 1 >= pos.trade.entry_idx:
@@ -193,7 +200,7 @@ def _run_session(strat, sess: Session, tail: list[dict], clock: ReplayClock, var
         # 2. bar exits at the close
         if pos is not None and k - 1 >= pos.trade.entry_idx:
             strat.history = history
-            reason = strat.candle_exit(pos.plan, today, {})
+            reason = strat.candle_exit(pos.plan, today, indicators)
             if reason:
                 _finish(pos, k - 1, last["close"], reason, close_dt)
                 out.append(_close(strat, pos))
@@ -203,24 +210,34 @@ def _run_session(strat, sess: Session, tail: list[dict], clock: ReplayClock, var
             out.append(_close(strat, pos))
             pos = None
         # 3. a new signal, flat only, on the strategy's bar boundary
-        if pos is not None or k >= n or not _evaluates_at(strat, k):
+        if pos is not None or k >= n or not _evaluates_at(strat, close_dt):
+            continue
+        if hasattr(strat, "MIN_TODAY_CANDLES") and k < (strat.MIN_TODAY_CANDLES or 20):
             continue
         strat.history = history
         if hasattr(strat, "futures_candles"):
             strat.futures_candles = [c for c in sess.fut_candles if c["timestamp"] < close_dt]
-        sig = run_sync(strat.evaluate(today, {}))
+        sig = run_sync(strat.evaluate(today, indicators))
         if sig is None:
             continue
         sig_t = close_dt.time().replace(tzinfo=None)
-        if _blocked(sig_t):
+        if _blocked(sig_t) or candles[k]["timestamp"] != close_dt:
             continue                                          # risk gate refuses; no state change
         plan = xp.ExitPlan.from_dict(sig.exit_plan)
         fill = candles[k]
+        signal_spot = plan.spot_entry
+        plan = plan.at_fill(fill["open"])
+        if plan is not None and hasattr(strat, "research_fill_plan"):
+            plan = strat.research_fill_plan(plan)
+        if plan is None:
+            continue
         side = "BUY" if sig.direction == Direction.BUY else "SELL"
-        risk = plan.sign * (plan.spot_entry - plan.spot_stop)
+        risk = round(plan.sign * (plan.spot_entry - plan.spot_stop), 2)
+        if risk <= 0:
+            continue
         tr = Trade(strategy=strat.name, variant=variant, day=str(sess.day), side=side,
                    signal_time=close_dt.strftime("%H:%M"), entry_time=fill["timestamp"].strftime("%H:%M"),
-                   plan_entry=plan.spot_entry, entry=fill["open"], stop0=plan.spot_stop,
+                   plan_entry=signal_spot, entry=fill["open"], stop0=plan.spot_stop,
                    target=plan.spot_target, risk_pts=round(risk, 2), entry_idx=k, notes=sig.notes or "")
         if feature_fn is not None:
             tr.features = feature_fn(sess, k, history, today, tr)
@@ -357,7 +374,7 @@ def walk_exit(sess: Session, t: Trade, variant: str, history: list[dict]) -> dic
     stop = t.stop0
     target = entry + s * 2 * r if variant in ("A_FIXED_2R", "B_BE1R_2R") else None
     be_armed = variant in ("B_BE1R_2R", "C_BE1R_ATR_TRAIL", "D_SWING_TRAIL")
-    hist5 = _bars5(history + c[:t.entry_idx])
+    hist5 = _bars5(history + c[:t.entry_idx]) if variant in ("C_BE1R_ATR_TRAIL", "E_ATR_CHANDELIER") else []
     a5 = atr(np.array([b["high"] for b in hist5]), np.array([b["low"] for b in hist5]),
              np.array([b["close"] for b in hist5]), 14) if len(hist5) >= 15 else np.array([np.nan])
     atr_entry = float(a5[-1]) if len(a5) and np.isfinite(a5[-1]) else r
@@ -424,5 +441,6 @@ def walk_exit(sess: Session, t: Trade, variant: str, history: list[dict]) -> dic
 
 def _res(px: float, reason: str, i: int, t: Trade, ambiguous: bool) -> dict:
     return {"r": round(t.sign * (px - t.entry) / t.risk_pts, 4) if t.risk_pts > 0 else 0.0,
-            "reason": reason, "exit_idx": i, "hold_min": float(i - t.entry_idx + 1),
+            "reason": reason, "exit_idx": i, "exit_px": px,
+            "hold_min": float(i - t.entry_idx + 1),
             "ambiguous": ambiguous}

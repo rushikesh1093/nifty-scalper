@@ -321,53 +321,28 @@ SESSION_OPEN_MINUTE = 9 * 60 + 15     # NSE cash/F&O open, 09:15 IST
 
 
 def resample(candles: list[dict], minutes: int) -> list[dict]:
-    """Group 1-min candles (oldest first) into *minutes*-minute bars aligned to
-    09:15 IST, per trading day. Only COMPLETED bars are returned: a bar is
-    complete once the 1-min candle of its last minute is present (or any later
-    candle). Each bar carries ``start`` / ``end`` (aware IST datetimes) and the
-    usual open/high/low/close/volume. Candles with unreadable timestamps or
-    before 09:15 are skipped.
+    """Return session-aligned bars containing every constituent minute once.
+    Repeated snapshots of a minute use the last supplied version.
     """
     from datetime import timedelta
     from app.services.market_data.timestamps import try_normalize_candle_timestamp
 
-    stamped = []
-    for cd in candles:
-        dt = try_normalize_candle_timestamp(cd.get("timestamp"))
-        if dt is None:
-            continue
-        mins = dt.hour * 60 + dt.minute
-        if mins < SESSION_OPEN_MINUTE:
-            continue
-        stamped.append((dt.replace(second=0, microsecond=0), cd))
-    if not stamped:
-        return []
-    stamped.sort(key=lambda x: x[0])
-    last_start = stamped[-1][0]
+    by_minute = {}
+    for candle in candles:
+        dt = try_normalize_candle_timestamp(candle.get("timestamp"))
+        if dt is not None and SESSION_OPEN_MINUTE <= dt.hour * 60 + dt.minute < 930:
+            by_minute[dt.replace(second=0, microsecond=0)] = candle
 
-    bars: list[dict] = []
-    cur = None
-    for dt, cd in stamped:
-        mins = dt.hour * 60 + dt.minute
-        offset = (mins - SESSION_OPEN_MINUTE) // minutes * minutes
-        b_start = dt.replace(hour=(SESSION_OPEN_MINUTE + offset) // 60,
-                             minute=(SESSION_OPEN_MINUTE + offset) % 60)
-        if cur is None or cur["start"] != b_start:
-            if cur is not None:
-                bars.append(cur)
-            cur = {"start": b_start, "end": b_start + timedelta(minutes=minutes),
-                   "timestamp": b_start.isoformat(),
-                   "open": float(cd["open"]), "high": float(cd["high"]),
-                   "low": float(cd["low"]), "close": float(cd["close"]),
-                   "volume": float(cd.get("volume") or 0)}
-        else:
-            cur["high"] = max(cur["high"], float(cd["high"]))
-            cur["low"] = min(cur["low"], float(cd["low"]))
-            cur["close"] = float(cd["close"])
-            cur["volume"] += float(cd.get("volume") or 0)
-    if cur is not None:
-        bars.append(cur)
-    # The newest bar is complete only once its last minute has been seen.
-    if bars and last_start + timedelta(minutes=1) < bars[-1]["end"]:
-        bars.pop()
-    return bars
+    buckets = {}
+    for dt in sorted(by_minute):
+        offset = (dt.hour * 60 + dt.minute - SESSION_OPEN_MINUTE) % minutes
+        start = dt - timedelta(minutes=offset)
+        buckets.setdefault(start, []).append(by_minute[dt])
+
+    return [
+        {"start": start, "end": start + timedelta(minutes=minutes), "timestamp": start.isoformat(),
+         "open": float(rows[0]["open"]), "high": max(float(r["high"]) for r in rows),
+         "low": min(float(r["low"]) for r in rows), "close": float(rows[-1]["close"]),
+         "volume": sum(float(r.get("volume") or 0) for r in rows)}
+        for start, rows in buckets.items() if len(rows) == minutes
+    ]

@@ -11,7 +11,7 @@ from sqlalchemy import func, select
 from tests.helpers import IST, make_signal, run, seed_config
 
 APP = pathlib.Path(__file__).resolve().parents[1] / "app"
-N_STRATEGIES = 8                       # app.strategies.names.ALL_STRATEGY_NAMES
+N_STRATEGIES = 12                      # all implementations, including replay-only rules
 NO_TRADE = APP / "services" / "trading" / "no_trade.py"
 
 SECTION12 = {
@@ -32,12 +32,12 @@ SECTION12 = {
                   "QUOTE_UNAVAILABLE", "QUOTE_STALE", "OI_UNAVAILABLE", "VOLUME_UNAVAILABLE",
                   "LIQUIDITY_TOO_LOW", "VOLUME_INSUFFICIENT", "SPREAD_TOO_WIDE",
                   "SLIPPAGE_TOO_HIGH", "PREMIUM_ABOVE_AFFORDABLE", "CONTRACT_UNSUITABLE",
-                  "SCORE_BELOW_MIN", "NO_OPTION_AVAILABLE", "OPTION_MOMENTUM_FAIL",
+                  "SCORE_BELOW_MIN", "NO_OPTION_AVAILABLE",
                   "ATR_VS_SL_DISTANCE"},
     "SIZING": {"KELLY_NO_EDGE", "SIZED_TO_ZERO", "LOT_UNAFFORDABLE", "INSUFFICIENT_CAPITAL",
                "INITIAL_RISK_NON_POSITIVE", "COSTS_EXCEED_EDGE"},
     "ENTRY": {"DUPLICATE_OPEN_POSITION", "CAPITAL_RACE_LOST", "DAILY_TRADE_CAP_RACE", "HALT_ENGAGED_MID_ENTRY",
-              "UNEXPECTED_ENTRY_ERROR"},
+              "UNEXPECTED_ENTRY_ERROR", "PLAN_EXPIRED"},
     "DEGRADATION": {"PERF_WRITE_FAILED", "MTM_DEGRADED", "FALLBACK_FILL", "DATA_GAP",
                     "DETECTOR_ERROR", "REGIME_MULTIPLIER_ERROR"},
 }
@@ -350,11 +350,37 @@ def test_outside_session_window_is_one_row_per_day_and_no_cycle_stats(quiet_runn
     assert run(_cycle_stats(sqlite_db)) == []
 
 
+def test_weekend_blocks_candle_evaluation(quiet_runner, sqlite_db, runtime_ctx):
+    runner, stubs, _ = quiet_runner
+    runtime_ctx.clock.set(datetime(2026, 12, 13, 11, 0, tzinfo=IST))
+    run(runner.run_cycle("NIFTY"))
+    assert [row.code for row in run(_rows(sqlite_db))] == ["OUTSIDE_SESSION_WINDOW"]
+    assert all(stub.calls == 0 for stub in stubs)
+
+
 def test_after_entry_cutoff_is_recorded(quiet_runner, sqlite_db, runtime_ctx):
     runner, _, _ = quiet_runner
     runtime_ctx.clock.set(datetime(2026, 9, 1, 15, 10, tzinfo=IST))
     run(runner.run_cycle("NIFTY"))
     assert [r.code for r in run(_rows(sqlite_db))] == ["AFTER_ENTRY_CUTOFF"]
+
+
+def test_entry_cutoff_keeps_candle_exits_active_until_square_off(quiet_runner, monkeypatch):
+    from app.services.trading.paper_engine import paper_engine
+
+    runner, stubs, feed = quiet_runner
+    closes = []
+
+    async def record_exit(underlying, strategies, candles, history, indicators):
+        closes.append(candles[-1]["timestamp"])
+
+    monkeypatch.setattr(paper_engine, "run_candle_exits", record_exit)
+    feed(354)
+    run(runner.run_cycle("NIFTY"))
+    feed(359)
+    run(runner.run_cycle("NIFTY"))
+    assert closes == ["2026-09-01 15:09:00"]
+    assert all(stub.calls == 0 for stub in stubs)
 
 
 def test_skip_loop_records_user_and_regime_disables_once(quiet_runner, sqlite_db, monkeypatch,

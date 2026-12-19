@@ -5,17 +5,17 @@ Also builds rolling 1-minute OHLC candles in memory.
 """
 import asyncio
 import logging
-from collections import defaultdict
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 
 from app.db.base import AsyncSessionLocal
 from app.db.models.tick import Tick
 from app.db.models.ohlc import OHLC
 from app.services.market_data.feed import TickData
+from app.services.market_data.prev_session import SESSION_CLOSE, SESSION_OPEN
+from app.services.market_data.timestamps import IST
 from app.services.cache.redis_client import redis_cache
 
 logger = logging.getLogger(__name__)
@@ -85,7 +85,7 @@ class CandleBuilder:
                     base: Optional[int] = None) -> dict:
         # Store bucket_start in IST so strategy time-window checks work correctly.
         # bucket is already UTC with tzinfo; convert to IST (UTC+5:30).
-        ist_bucket = bucket.astimezone(timezone(timedelta(hours=5, minutes=30)))
+        ist_bucket = bucket.astimezone(IST)
         cum = tick.volume or 0
         if base is None:        # first candle for this token: count from its first tick
             base = cum
@@ -201,6 +201,12 @@ class TickWriter:
 
             completed = self._candle_builder.update(tick)
             if completed:
+                # Keep raw ticks, but a weekend or pre-open quote must not evict
+                # indicator history. Check the bucket being closed, not the new
+                # tick, so a 15:30 tick still commits the 15:29 candle.
+                bucket = completed["bucket_start"].astimezone(IST)
+                if bucket.weekday() >= 5 or not SESSION_OPEN <= bucket.time() < SESSION_CLOSE:
+                    continue
                 # Push to Redis so strategy_runner can read candles in real-time
                 redis_candle = {
                     "token":     completed["token"],

@@ -1,0 +1,164 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Forward test · Nifty Scalper</title>
+<style>
+:root{color-scheme:dark;--bg:#090e17;--surface:#101724;--line:#263247;--muted:#a1afc6;--blue:#a4acff;--mint:#42deb4;--warn:#ffc071}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:#f2f6ff;font:14px/1.5 system-ui,sans-serif;font-variant-numeric:tabular-nums}
+nav,.heading,.tools,.book-title,.split,nav a,button,.state{display:flex;align-items:center;gap:10px}
+nav{padding:0 3%;min-height:62px;background:var(--surface);border-bottom:1px solid var(--line);gap:24px}
+a{color:var(--muted);text-decoration:none;font-weight:500}a:hover,button:hover{color:white}
+.brand{font-size:16px;letter-spacing:-.4px;color:white;font-weight:650;margin-right:10px}
+svg{width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
+.brand svg{background:#6066eb;padding:5px;border-radius:9px;width:32px;height:32px}
+.active{color:var(--blue);box-shadow:inset 0 -2px;align-self:stretch;display:flex;align-items:center}
+.tag{margin-left:auto;color:var(--mint);font-weight:650;letter-spacing:1.5px;font-size:11px}
+main{width:min(1190px,94%);margin:32px auto}
+.heading,.book-title,.split{justify-content:space-between;flex-wrap:wrap}
+h1,h2,p{margin:0}h1{font-size:clamp(24px,3vw,31px);letter-spacing:-1px;line-height:1.25}
+h2{font-size:16px;letter-spacing:-.3px}p,small,footer,.state{color:var(--muted);font-size:13px}
+p{margin-top:6px}button,summary{cursor:pointer}
+button{font:inherit;font-size:13px;color:#dde6f6;border:1px solid #35455f;border-radius:8px;background:#161f2f;padding:8px 12px}
+button:hover{background:#223049}button:disabled{opacity:.45;cursor:default}button svg{width:16px;height:16px}
+.state:before,.book-title h2:before{content:"";display:inline-block;background:var(--dot,var(--warn));height:8px;width:8px;border-radius:100%}
+.state[data-mode=ok]{--dot:var(--mint)}.state[data-mode=closed]{--dot:var(--blue)}
+.books,.grid{display:grid;gap:18px;grid-template-columns:1fr 1fr;margin:22px 0 18px}
+section,article,details{border:1px solid var(--line);border-radius:15px;background:var(--surface);min-width:0;overflow:hidden}
+article{padding:20px 24px;--dot:var(--blue);background:linear-gradient(120deg,#1c2444,transparent 62%),var(--surface)}
+article:nth-child(2){--dot:var(--mint);background:linear-gradient(120deg,#113134,transparent 62%),var(--surface)}
+.book-title h2:before{margin-right:10px;vertical-align:2px}
+.amount{font-size:clamp(26px,3vw,36px);font-weight:600;letter-spacing:-1.2px;margin:2px 0 14px}
+.eyebrow{font-size:12px;color:#bfcbde;margin-top:20px}
+.metrics{display:grid;grid-template-columns:1fr 1fr 1.3fr;gap:10px;border-top:1px solid #ffffff19;padding-top:13px}
+.metrics b{display:block;font-size:16px;margin-top:3px;font-weight:600;overflow-wrap:anywhere}
+.grid{grid-template-columns:1.5fr 1fr;margin-top:0}
+.split{padding:16px 20px;border-bottom:1px solid var(--line)}
+.switch{display:flex;background:#0b1220;padding:3px;border-radius:8px;gap:2px}
+.switch button{background:none;border:0;padding:5px 10px;color:var(--muted);font-size:12px}
+.switch [aria-pressed=true]{background:#293651;color:white}
+table{border-collapse:collapse;width:100%;text-align:right;font-size:13px}
+td,th{padding:11px 20px;border-bottom:1px solid #222d40}
+th{color:var(--muted);font-size:12px;font-weight:500}
+th:first-child,td:first-child{text-align:left;color:#c2cfe3}
+th:nth-child(2){color:var(--blue)}th:nth-child(3){color:var(--mint)}
+tr:last-child td{border:0}tbody tr:hover{background:#ffffff04}
+.plus{color:var(--mint)}.minus{color:#ff8899}
+.note{font-size:12px;padding:13px 20px;border-top:1px solid var(--line);margin:0}
+.rules{padding:0 20px}.rule{padding:15px 0}.rule+.rule{border-top:1px solid var(--line)}
+.rule b{font-size:14px;font-weight:550}.rule p{line-height:1.65}
+.rule small{font-size:11px;color:var(--mint);float:right;margin-top:3px}
+.rule:last-child small{color:var(--muted)}
+details{padding:14px 20px;color:#c2cfe3;font-size:13px}details p{max-width:90ch}
+footer{margin:18px 0;display:flex;flex-wrap:wrap;justify-content:space-between;gap:10px;font-size:12px}
+#warning{margin-top:14px;color:var(--warn)}
+@media(max-width:940px){.grid{grid-template-columns:1fr}article{padding:16px}.metrics small{font-size:12px}.metrics b{font-size:14px}}
+@media(max-width:700px){nav{gap:10px;font-size:12px;min-height:54px;overflow:auto;white-space:nowrap}.brand{font-size:0;gap:0;margin:0}.books{grid-template-columns:1fr;gap:10px;margin:16px 0 10px}
+main{margin:20px auto}.grid{gap:10px}.tools{width:100%;justify-content:space-between}.state{font-size:12px}
+td,th{padding:10px 8px;font-size:12px;overflow-wrap:anywhere}table{table-layout:fixed}th:first-child{width:34%}
+.split{padding:12px}.eyebrow{margin-top:8px}.amount{margin-bottom:8px}.metrics{padding-top:8px}.tag{font-size:10px}.book-title small{font-size:12px}}
+</style>
+</head>
+<body>
+<nav aria-label="Primary">
+<a class="brand" href="http://127.0.0.1:3000/" aria-label="Nifty Scalper"><svg viewBox="0 0 24 24"><path d="M2 17l7-7 5 5 8-9m-7 0h7v7"/></svg>Nifty Scalper</a>
+<a href="http://127.0.0.1:3000/">Market</a><a href="http://127.0.0.1:3000/trading">Trading</a>
+<span class="active" aria-current="page">Forward test</span><a href="http://127.0.0.1:8020/">Monitor</a><span class="tag">PAPER</span>
+</nav>
+<main>
+<div class="heading"><div><h1>Forward test</h1><p id="period">NIFTY options · Two independent paper accounts</p></div>
+<div class="tools"><span class="state" role="status" id="state">Connecting…</span>
+<button id="download" disabled><svg viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></svg>Export CSV</button></div></div>
+<div id="warning" role="alert" hidden></div>
+<div class="books"></div>
+<div class="grid">
+<section><div class="split"><h2>Account comparison</h2>
+<div class="switch" role="group" aria-label="Comparison view"><button aria-pressed="true">Results</button><button aria-pressed="false">Entries</button></div></div>
+<table><thead><tr><th>Metric</th><th>Current</th><th>Trial</th><th>Trial − current</th></tr></thead><tbody></tbody></table>
+<p class="note" id="note"></p></section>
+<section><div class="split"><h2>Strategy rules</h2><small>Trial account</small></div>
+<div class="rules">
+<div class="rule"><small>Retry eligible</small><b>Momentum Burst</b><p>One retry with a 15% premium stop when the original 20% stop exceeds the risk limit in normal volatility.</p></div>
+<div class="rule"><small>Retry eligible</small><b>Afternoon Continuation</b><p>Same retry rule. The ₹1,200 risk cap and first-trade-only requirement still apply.</p></div>
+<div class="rule"><small>Unchanged</small><b>EMA RSI</b><p>Both accounts use the same entry and exit rules. An existing position can affect the next entry.</p></div>
+</div></section>
+</div>
+<details><summary>How costs and risk are measured</summary>
+<p>Both books start the comparison with a ₹80,000 capital setting. Only entries since the comparison began are counted. Open trades are excluded from realized returns, win rate and peak-to-trough drawdown.</p>
+<p>Gross results use simulated fills with spread and slippage. Net results deduct brokerage, STT, exchange charges, SEBI fees, stamp duty and GST. Fallback entries use last traded price when a valid ask is unavailable.</p>
+<p>The trial repeats option selection and all risk checks before opening. Its 15% cap can tighten the premium stop. The structural index stop and target remain in place.</p></details>
+<footer><span id="updated">Refreshes every 10 seconds</span><a href="http://127.0.0.1:3000/trading">Open trading desk →</a></footer>
+</main>
+<script>
+const $=s=>document.querySelector(s);
+const money=new Intl.NumberFormat('en-IN',{currency:'INR',style:'currency'});
+const stamp=t=>new Date(t).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',dateStyle:'medium',timeStyle:'medium'});
+const groups=[
+ [['Gross P&L','gross'],['Brokerage','brokerage'],['Statutory charges','charges'],['Realized net','net'],['Closed trades','closed'],['Winners','wins'],['Max drawdown','drawdown']],
+ [['All entries','entries'],['Momentum Burst','MOMENTUM_BURST'],['EMA RSI','EMA_RSI_PULLBACK_15M'],['Afternoon Continuation','AFTERNOON_CONTINUATION'],['15% retry entries','retries'],['Fallback entries','fallback'],['Open positions','open']]
+];
+const cash=new Set(['gross','brokerage','charges','net','drawdown']);
+const get=(b,k)=>b?.[k]??b?.strategies?.[k];
+const format=(v,k)=>v==null?'—':cash.has(k)?money.format(v):String(v);
+const tone=v=>v>0?'plus':v<0?'minus':'';
+let data,view=0;
+function render(){
+ const books=$('.books'),body=$('tbody');
+ books.replaceChildren();body.replaceChildren();
+ for(const [key,label] of [['current','Current account'],['trial','Trial account']]){
+  const b=data?.[key],el=document.createElement('article');
+  el.innerHTML='<div class="book-title"><h2></h2><small>₹80,000 capital</small></div><div class="eyebrow">Realized net P&L</div><div class="amount"></div><div class="metrics"></div>';
+  el.querySelector('h2').textContent=label;
+  const net=el.querySelector('.amount');net.textContent=format(b?.net,'net');net.className='amount '+tone(b?.net);
+  for(const [name,v] of [['Entries',b?.entries],['Open',b?.open],['Win rate',b?.closed?(100*b.wins/b.closed).toFixed(1)+'%':null]]){
+   const item=document.createElement('div');item.innerHTML='<small></small><b></b>';
+   item.firstChild.textContent=name;item.lastChild.textContent=v??'—';el.lastChild.append(item);
+  }
+  books.append(el);
+ }
+ for(const [label,key] of groups[view]){
+  const a=get(data?.current,key),b=get(data?.trial,key),tr=body.insertRow();
+  tr.insertCell().textContent=label;
+  for(const v of [a,b,a==null||b==null?null:Math.round((b-a)*100)/100]){
+   const cell=tr.insertCell();cell.textContent=(cell.cellIndex===3&&v>0?'+':'')+format(v,key);
+   if(key==='net')cell.className=tone(v);
+  }
+ }
+ $('#note').textContent=!data?'Waiting for account data.':view?'Retry and fallback entries are included in the strategy totals.':
+ data.current.closed+data.trial.closed===0?'No closed trades yet. Win rates appear after the first close.':'Results use closed trades only. Costs and drawdown are positive amounts.';
+}
+document.querySelectorAll('.switch button').forEach((button,i,buttons)=>button.onclick=()=>{
+ view=i;buttons.forEach(b=>b.setAttribute('aria-pressed',String(b===button)));render();
+});
+$('#download').onclick=()=>{
+ if(!data)return;
+ const rows=[['Since IST','Updated IST','Metric','Current','Trial','Trial minus current']];
+ for(const [label,key] of groups.flat()){
+  const a=get(data.current,key),b=get(data.trial,key);
+  rows.push([data.since,data.updated,label,a,b,Math.round((b-a)*100)/100]);
+ }
+ const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([rows.map(r=>r.join(',')).join('\r\n')],{type:'text/csv'}));
+ a.download='nifty-forward-'+data.updated.slice(0,10)+'.csv';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);
+};
+async function update(){
+ const state=$('#state'),warn=$('#warning');
+ try{
+  const r=await fetch('/status',{cache:'no-store',signal:AbortSignal.timeout(5000)});
+  if(!r.ok)throw Error();
+  const d=await r.json();
+  if(!d.current||!d.trial||!Number.isFinite(Date.parse(d.updated))||Date.now()-Date.parse(d.updated)>35000)throw Error(d.state==='Starting'?'Starting':'');
+  data=d;state.textContent=d.state;state.dataset.mode=d.state==='Monitoring'?'ok':d.state.startsWith('Waiting')?'closed':'paused';
+  $('#period').textContent='NIFTY options · Since '+stamp(d.since)+' IST';
+  $('#updated').textContent='Updated '+stamp(d.updated)+' IST · Refreshes every 10 seconds';
+  warn.hidden=true;$('#download').disabled=false;render();
+ }catch{
+  state.dataset.mode='paused';state.textContent='Status unavailable';
+  warn.textContent=data?'Showing the last snapshot. Check the worker before relying on these numbers.':'No fresh comparison data. Check that the paper worker is running.';
+  warn.hidden=false;$('#download').disabled=true;
+ }
+}
+render();update();setInterval(update,10000);
+</script>
+</body></html>

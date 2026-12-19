@@ -122,6 +122,11 @@ class TradingParams:
     # volatility axis did not predict the next 30 minutes' range
     # (docs/REGIME_REDESIGN.md). True restores the regime_rules map.
     regime_gating: bool = False
+    # Opt-in paper experiment. Does not enable the strategy or bypass evidence gates.
+    momentum_2r: bool = False
+    ema_rsi_morning_only: bool = False
+    forward_trio: bool = False
+    pair_confirmation: bool = False
     # Evidence gates in the risk gate (docs/EVIDENCE_GATES.md), since 31 Oct 2026.
     # Strategies refused outright: SUPERTREND_EMA lost after costs in every
     # variant, every exit engine and every year of 2023-26 (-0.147 R a trade
@@ -129,7 +134,7 @@ class TradingParams:
     evidence_blocked_strategies: tuple = ("SUPERTREND_EMA",)
     # True: also refuse a strategy whose own closed paper trades in this run
     # (since its RULE_SINCE date) are DISABLED_FOR_RESEARCH by the research gates
-    # (negative on >= 100 trades, or a CI wholly below 0). Checked once a day.
+    # (nonpositive expectancy on >= 100 valid trades). Checked once a day.
     evidence_auto_block: bool = True
     # Strategies whose entries are skipped while regime v2 reads LOW volatility.
     # Only EMA_RSI_PULLBACK_15M improved in every year (-0.31 -> -0.29,
@@ -348,6 +353,13 @@ class TradingParams:
         unknown = sorted(set(mh) - allowed)
         if unknown:
             v.append(f"max_hold_minutes has unknown strategy keys {unknown}")
+        for key in ("momentum_2r", "ema_rsi_morning_only", "pair_confirmation", "forward_trio"):
+            if not isinstance(getattr(self, key), bool):
+                v.append(f"{key} must be a boolean")
+        if self.forward_trio and (not self.pair_confirmation or self.max_lots_per_trade != 1):
+            v.append("forward_trio requires pair confirmation and single-lot sizing")
+        if self.pair_confirmation and not (self.momentum_2r and self.ema_rsi_morning_only):
+            v.append("pair_confirmation requires momentum_2r and ema_rsi_morning_only")
         if not (0 <= self.max_option_buys_per_day <= 50):
             v.append(f"max_option_buys_per_day={self.max_option_buys_per_day} must be in [0, 50]")
         for key in ("evidence_blocked_strategies", "low_vol_skip_strategies", "pe_only_strategies"):

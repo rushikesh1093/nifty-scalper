@@ -19,7 +19,7 @@ param(
     [string]$Python = "python",
     [string]$BindHost = "127.0.0.1",
     [int]$Port = 8000,
-    [int]$HealthTimeoutSeconds = 180,
+    [int]$HealthTimeoutSeconds = 360,
     [int]$PostgresPort = 5432,
     [int]$RedisPort = 6379
 )
@@ -45,7 +45,11 @@ if ($ist.DayOfWeek -ne "Saturday" -and $ist.DayOfWeek -ne "Sunday" -and $ist.Tim
 }
 
 if (Test-Port $BindHost $Port) {
-    Write-Host "Port $Port already answers: the backend is already running. Nothing started."
+    $health = Invoke-RestMethod -Uri "http://${BindHost}:$Port/health" -TimeoutSec 5
+    if ($null -eq $health.feed_connected -or $null -eq $health.readiness) {
+        throw "Port $Port is occupied by a service without the Nifty Scalper health response."
+    }
+    Write-Host "Backend is already running on port $Port (health $($health.status))."
     exit 0
 }
 if (-not (Test-Port "127.0.0.1" $PostgresPort)) { Write-Warning "Postgres does not answer on port $PostgresPort." }
@@ -58,7 +62,7 @@ $out = Join-Path $logs "uvicorn-$stamp.out.log"
 $err = Join-Path $logs "uvicorn-$stamp.err.log"
 
 $proc = Start-Process -FilePath $Python `
-    -ArgumentList @("-m", "uvicorn", "app.main:app", "--host", $BindHost, "--port", "$Port") `
+    -ArgumentList @("-X", "utf8", "-m", "uvicorn", "app.main:app", "--host", $BindHost, "--port", "$Port") `
     -WorkingDirectory $backend -WindowStyle Hidden -PassThru `
     -RedirectStandardOutput $out -RedirectStandardError $err
 Set-Content -Path (Join-Path $logs "backend.pid") -Value $proc.Id

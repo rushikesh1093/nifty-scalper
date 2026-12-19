@@ -68,6 +68,7 @@ async def export(a) -> None:
     from app.core.trading_params import TradingParams
     from app.db.base import Base
     from app.services.replay.cli import create_sqlite_schema
+    from app.services.replay.data_loader import HISTORY_LOOKBACK_DAYS
     from app.services.trading.option_selector import choose_expiry
 
     env = read_env(a.env_file)
@@ -101,7 +102,8 @@ async def export(a) -> None:
                         c.execute(insert(T[table]), rows[i:i + 20_000])
             return len(rows)
 
-        lo = datetime.combine(a.date_from, dtime(0), IST).astimezone(timezone.utc)
+        lo = datetime.combine(a.date_from - timedelta(days=HISTORY_LOOKBACK_DAYS),
+                              dtime(0), IST).astimezone(timezone.utc)
         hi = datetime.combine(a.date_to + timedelta(days=1), dtime(0), IST).astimezone(timezone.utc)
 
         futs = await con.fetch("select * from instruments where name='NIFTY' "

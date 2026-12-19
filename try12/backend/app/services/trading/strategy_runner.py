@@ -14,6 +14,7 @@ from datetime import datetime, date, time as dtime
 from typing import Optional
 
 from app.strategies.strategies import build_strategies
+from app.strategies.names import EXPERIMENTS
 from app.strategies.indicators import compute_all
 from app.runtime.context import ctx, market, now_ist, params, sessions, trading_day
 from app.services.trading.paper_engine import paper_engine
@@ -23,6 +24,7 @@ from app.services.trading.regime_detector import regime_detector
 from app.services.trading.strategy_orchestrator import strategy_orchestrator
 from app.services.trading.regime_rules import get_regime_rule
 from app.services.trading.session_times import entry_cutoff, parse_square_off
+from app.services.trading.signal_diagnostics import session_window_open
 from app.services.trading.wiring import wire_signal_handlers
 from app.services.trading import no_trade
 from app.services.trading.no_trade import ReasonCode, Stage
@@ -360,7 +362,8 @@ class StrategyRunner:
         Every gate that stops the cycle writes one no_trade_decisions row
         (deduped per underlying/candle/code), and every in-window cycle adds
         to the cycle_stats row — the positive evidence of evaluation (§12)."""
-        ist_t = self._ist_now().time().replace(tzinfo=None)
+        current = self._ist_now()
+        ist_t = current.time().replace(tzinfo=None)
 
         # Only run during the signal window (settings.SESSION_*_IST,
         # 9:15 – 15:25) and stop evaluating strategies at the entry
@@ -369,11 +372,12 @@ class StrategyRunner:
         # authoritative gate. square_off_time comes through ctx().control
         # (live row / replay RunConfig), never the shared row in replay.
         start_t, end_t = settings.SESSION_START_IST, settings.SESSION_END_IST
-        cutoff = entry_cutoff(await ctx().control.square_off_time())
-        if ist_t < start_t or ist_t > end_t:
+        square_off = parse_square_off(await ctx().control.square_off_time())
+        cutoff = entry_cutoff(square_off, ctx().cfg.entry_cutoff_buffer_min)
+        if not session_window_open(current, start_t, end_t):
             await self._record_day_gate(
                 underlying, ReasonCode.OUTSIDE_SESSION_WINDOW,
-                f"{ist_t:%H:%M} IST is outside the signal window "
+                f"{current:%a %H:%M} IST is outside the weekday signal window "
                 f"{start_t:%H:%M}-{end_t:%H:%M}",
             )
             return
@@ -382,6 +386,8 @@ class StrategyRunner:
                 underlying, ReasonCode.AFTER_ENTRY_CUTOFF,
                 f"{ist_t:%H:%M} IST is at/after the entry cutoff {cutoff:%H:%M}",
             )
+            if ist_t < square_off:
+                await self._run_underlying(underlying, {}, exits_only=True)
             return
 
         with no_trade.cycle_tally() as tally:
@@ -471,7 +477,7 @@ class StrategyRunner:
         """Current IST datetime from the ctx clock (timezone-aware)."""
         return now_ist()
 
-    async def _run_underlying(self, underlying: str, flags: dict) -> bool:
+    async def _run_underlying(self, underlying: str, flags: dict, *, exits_only: bool = False) -> bool:
         """Evaluate one candle. Returns True once today's candles were read
         (the cycle "evaluated a candle", whether or not a later gate fired)."""
         tally = no_trade.current_tally() or no_trade.CycleTally()
@@ -539,9 +545,10 @@ class StrategyRunner:
             return False
         candle_ts = str(candles[-1].get("timestamp", ""))
 
-        enabled = [s for s in self._strategies.get(underlying, []) if flags.get(s.name, True)]
+        enabled = [s for s in self._strategies.get(underlying, [])
+                   if flags.get(s.name, s.name not in EXPERIMENTS)]
         need = min((_readiness(s) for s in enabled), default=MIN_TODAY_CANDLES)
-        if len(candles) < need:
+        if not exits_only and len(candles) < need:
             # Not enough today-only candles yet — market just opened or no data.
             # Do NOT fall back to multi-day candles: that would corrupt ORB high/low
             # (computed from today's first 15 candles) and the intraday VWAP reset.
@@ -609,6 +616,8 @@ class StrategyRunner:
                 underlying, self._strategies.get(underlying, []), candles, history, indicators)
         except Exception as exc:
             logger.error("[%s] candle-close exits failed: %s", underlying, exc, exc_info=True)
+        if exits_only:
+            return True
 
         # ── Gate 1: ATR filter — skip if market is too choppy / dead ─────────
         atr_min = ATR_MIN_NIFTY if underlying == "NIFTY" else ATR_MIN_BANKNIFTY
@@ -700,11 +709,12 @@ class StrategyRunner:
         # ── Run strategies ────────────────────────────────────────────────────
         # The merged flags are the only gate (the detector-owned cooldown is
         # expressed through the REGIME_TRANSITION rule enabling nothing).
-        await self._ensure_prev_session(underlying)       # no-op once resolved today
+        if any(getattr(s, "NEEDS_PREV_SESSION", False) for s in enabled):
+            await self._ensure_prev_session(underlying)
         for strat in self._strategies.get(underlying, []):
             if len(candles) < _readiness(strat):
                 continue            # not ready yet today: neither evaluated nor a rejection
-            if getattr(strat, "NEEDS_PREV_SESSION", False) and flags.get(strat.name, True):
+            if getattr(strat, "NEEDS_PREV_SESSION", False) and strat in enabled:
                 problem = strat.prev_session_problem()
                 if problem is not None:
                     # one STRATEGY_GATE row a day (state change), not one per minute
@@ -713,7 +723,7 @@ class StrategyRunner:
                                               f"{strat.name}: {problem}")
                     continue
             if not final_flags.get(strat.name, False):
-                if not flags.get(strat.name, True):
+                if strat not in enabled:
                     self._queue_strategy_gate(tally, underlying, strat.name,
                                               ReasonCode.STRATEGY_USER_DISABLED,
                                               f"{strat.name} disabled by user flag")

@@ -152,11 +152,10 @@ async def strategy_report(
     return out
 
 
-async def _shadow_summary(db: AsyncSession, run_id: str) -> dict:
+async def _shadow_summary(db: AsyncSession, run_id: str, rule_since: dict[str, date]) -> dict:
     """What refused signals would have made, per strategy and refusing rule
     (app.services.trading.shadow_outcomes), since each strategy's rule date."""
     from app.db.models.paper_trade import StrategySignal
-    from app.services.metrics.strategy_evidence import RULE_SINCE
     from app.services.trading import shadow_outcomes as so
     rows = (await db.execute(
         select(StrategySignal.strategy_name, StrategySignal.signal_time, StrategySignal.skip_reason,
@@ -165,7 +164,7 @@ async def _shadow_summary(db: AsyncSession, run_id: str) -> dict:
         .where(StrategySignal.run_id == run_id, StrategySignal.shadow_r_net.is_not(None)))).all()
     out = []
     for name, t, reason, r, code in rows:
-        since = RULE_SINCE.get(name)
+        since = rule_since.get(name)
         if since is not None and t is not None and t.date() < since:
             continue
         out.append({"strategy": name, "code": code or so.skip_code(reason), "r_net": r})
@@ -184,8 +183,9 @@ async def strategy_evidence(run_id: str = Depends(run_id_query),
     from app.services.metrics import strategy_report as sr
     log = await sr.load_closed(db, run_id)
     p = params()
+    dates = se.paper_rule_since(p) if run_id == "PAPER" else se.RULE_SINCE
     out = {"run_id": run_id, "criteria": criteria_dict(),
-           "rule_since": {k: str(v) for k, v in se.RULE_SINCE.items()},
+           "rule_since": {k: str(v) for k, v in dates.items()},
            # The policy the risk gate applies now (TradingParams), so the dashboard
            # shows the engine's settings, not a copy of them.
            "policy": {"evidence_blocked_strategies": list(p.evidence_blocked_strategies),
@@ -194,8 +194,8 @@ async def strategy_evidence(run_id: str = Depends(run_id_query),
                       "low_vol_skip_strategies": list(p.low_vol_skip_strategies),
                       "max_option_buys_per_day": p.max_option_buys_per_day,
                       "regime_gating": p.regime_gating},
-           "strategies": _jsonable(se.evaluate(log)),
-           "shadow": await _shadow_summary(db, run_id)}
+           "strategies": _jsonable(se.evaluate(log, rule_since=dates)),
+           "shadow": await _shadow_summary(db, run_id, dates)}
     if not log:
         out["empty_reason"] = EMPTY_REASON
     return out

@@ -64,6 +64,7 @@ class RuntimeContext:
     instruments: "InstrumentPort"
     control: "RunControlPort"                 # kill switch, study_phase, square_off_time
     is_replay: bool
+    evidence_since: Optional[dict[str, date]] = None
 
 
 _ctx: ContextVar[Optional[RuntimeContext]] = ContextVar("runtime_context")

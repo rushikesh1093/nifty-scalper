@@ -213,6 +213,20 @@ def test_a_concurrent_commit_between_check_12_and_13b_loses_the_race(day, sqlite
     assert _count(sqlite_db) == 1
 
 
+@pytest.mark.parametrize("limit, amount, expected", [
+    (1, 1_000.0, "MAX_OPEN_POSITIONS"),
+    (2, 20_001.0, "CAPITAL_RACE_LOST"),
+])
+def test_locked_entry_respects_limits_after_another_fill(day, sqlite_db, limit, amount, expected):
+    with using(with_cfg(day, capital=100_000.0, open_exposure_cap_pct=40.0,
+                        max_open_positions=limit)):
+        advisory = _used(sqlite_db)
+        run(add_position(sqlite_db, trade_amount_used=20_000.0))
+        decision = run(_enter(sqlite_db, day, capital_used=amount, advisory_used=advisory))
+    assert not decision.allowed and decision.code.value == expected
+    assert _count(sqlite_db) == 1 and _used(sqlite_db) == 20_000.0
+
+
 def test_another_runs_positions_do_not_consume_this_runs_headroom(day, sqlite_db):
     run(add_position(sqlite_db, run_id="RPL-failed", trade_amount_used=190_000.0))
     assert _used(sqlite_db, "PAPER") == 0.0 and _used(sqlite_db, "RPL-failed") == 190_000.0
