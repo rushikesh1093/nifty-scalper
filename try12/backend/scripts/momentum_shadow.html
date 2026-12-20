@@ -1,0 +1,41 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>Momentum shadow | NIFTY</title>
+<style>
+body{background:#10181f;color:#edf4f8;font:16px/1.55 system-ui;margin:6vh auto;padding:0 5%;max-width:990px}
+h1{letter-spacing:-1.5px;font-size:clamp(30px,5vw,48px);margin:8px 0}h2{font-size:19px;margin-top:32px}
+small,p,th{color:#afbfcc}strong,a{color:#73e4c6}section{background:#18252f;border:1px solid #2c404d;border-radius:14px;padding:16px;overflow:auto}
+table{width:100%;white-space:nowrap;border-collapse:collapse;text-align:right;font-variant-numeric:tabular-nums}
+td,th{padding:10px;border-bottom:1px solid #31434e}th{font-weight:500;font-size:14px}td:first-child,th:first-child{text-align:left}
+#stats{font-size:20px}#state{color:#ffd28a}footer{margin-top:32px}a{margin-right:20px}
+</style>
+<small>NIFTY &nbsp; / &nbsp; PAPER ONLY &nbsp; / &nbsp; &#8377;80,000</small>
+<h1>Momentum shadow</h1>
+<strong id="state">Checking worker...</strong><p id="period"></p>
+<section><table><thead><tr><th>Account</th><th>Entries</th><th>Open</th><th>Gross</th><th>Brokerage</th><th>Taxes &amp; fees</th><th>Net</th><th>Max DD</th></tr></thead><tbody id="books"></tbody></table></section>
+<small>Both accounts measured since shadow launch. P&amp;L and drawdown use closed trades. Slippage is included in fills.</small>
+<h2>Momentum Burst fallback</h2>
+<section><strong id="stats"></strong><div id="skip"></div>
+<p>After normal selection and any eligible sizing retry fail the risk limit, check one strike in the money and two or three strikes out of the money. Keep the same expiry and risk limits.</p></section>
+<h2>Recent shadow trades</h2><section><table><thead><tr><th>Option</th><th>Strategy</th><th>Search</th><th>Entry</th><th>Exit</th><th>Net</th></tr></thead><tbody id="recent"></tbody></table><p id="empty"></p></section>
+<p>Entries require fresh bid and ask quotes. Exits show the paper engine's fill source, including simulated targets and emergency exits.</p>
+<footer><a href="http://127.0.0.1:8020/">Existing accounts</a><a href="/status">Status &amp; fee rates</a></footer>
+<script>
+const el=id=>document.getElementById(id),money=n=>n.toLocaleString('en-IN',{style:'currency',currency:'INR'});
+function row(id,items){const r=el(id).insertRow();for(const v of items)r.insertCell().textContent=v}
+const stamp=t=>new Date(t).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'});
+async function refresh(){
+try{
+const d=await (await fetch('/status',{cache:'no-store',signal:AbortSignal.timeout(5000)})).json();
+el('state').textContent=d.state;
+if(!d.shadow||!(Date.now()-Date.parse(d.updated)<35000))throw Error();
+el('period').textContent='Since '+stamp(d.since)+' IST / Updated '+stamp(d.updated)+' IST';
+el('books').replaceChildren();el('recent').replaceChildren();
+for(const [label,b] of [['Shadow',d.shadow],['Original',d.current]])row('books',[label,b.entries,b.open,...[b.gross,b.brokerage,b.charges,b.net,b.drawdown].map(money)]);
+const m=d.momentum;
+el('stats').textContent=m.attempts+' attempts / '+m.entries+' entries / '+money(m.closed_net)+' closed net';
+el('skip').textContent=m.last_skip?'Last fallback rejection - '+m.last_skip:'';
+for(const t of m.recent)row('recent',[t.symbol,t.strategy,t.fallback?'Fallback':'Standard',t.entry,t.exit||'Open',t.net===null?'--':money(t.net)]);
+el('empty').textContent=m.recent.length?'':'No shadow trades yet.';
+}catch{el('state').textContent='No fresh status. Any displayed figures may be stale.'}}
+refresh();setInterval(refresh,10000);
+</script></html>

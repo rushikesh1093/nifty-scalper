@@ -1,4 +1,5 @@
 "use client";
+import { localSocket } from "@/lib/socketBase";
 import { useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { queryKeys } from "@/lib/queryKeys";
@@ -20,7 +21,7 @@ function resolveWsBase(raw: string | undefined): string {
   }
 }
 
-export const SIGNALS_WS_URL = `${resolveWsBase(process.env.NEXT_PUBLIC_WS_URL)}/trading/ws/signals`;
+export const SIGNALS_WS_URL = `${localSocket(resolveWsBase(process.env.NEXT_PUBLIC_WS_URL))}/trading/ws/signals`;
 
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_CAP_MS = 30_000;

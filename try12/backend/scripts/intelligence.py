@@ -1,0 +1,501 @@
+"""Trading Intelligence Centre. Only intelligence_data receives persistent analytics."""
+
+import asyncio
+import json
+import logging
+import shutil
+import socket
+import sqlite3
+from contextlib import asynccontextmanager, closing
+from datetime import date, datetime
+from pathlib import Path
+
+import httpx
+import redis.asyncio as redis
+import uvicorn
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse
+from sqlalchemy import select
+
+from app.core.config import settings
+from app.db.models.paper_trade import PaperPosition
+from app.services.market_data.data_health import in_session
+from app.services.market_data.timestamps import IST
+from scripts.intel_analysis import BOOKS, DDL, analyse, compare, record, sample, walk
+from scripts.observer_books import TRIAL, primary, readonly, snapshot, trial, universe
+from scripts.observer_metrics import local, metrics
+
+ROOT = TRIAL.parents[1] / "intelligence_data"
+SHADOW = TRIAL.parents[1] / "shadow_data" / "momentum.sqlite3"
+LOG = logging.getLogger("intelligence")
+SLOTS = {
+    "08:55": "Database, Redis and authentication",
+    "09:05": "Contracts and profiles",
+    "09:15": "Feed and candles",
+    "09:20": "Quote coverage",
+    "15:35": "Reconciliation",
+}
+SPOTS = {"NIFTY": settings.NIFTY_TOKEN, "BANKNIFTY": settings.BANKNIFTY_TOKEN}
+URLS = {
+    "monitor": "8020/status",
+    "shadow": "8022/status",
+    "trial": "8018/status",
+    "health": "8000/health",
+}
+
+
+def connect(root):
+    db = sqlite3.connect(root / "centre.sqlite3", timeout=3)
+    db.row_factory = sqlite3.Row
+    return db
+
+
+def prepare(root):
+    if root.resolve() != root:
+        raise RuntimeError("Expected private storage")
+    root.mkdir(exist_ok=True)
+    file = root / "centre.sqlite3"
+    if file.is_symlink() or (file.exists() and file.stat().st_nlink != 1):
+        raise RuntimeError("Expected private database")
+    with closing(connect(root)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript(DDL)
+
+
+async def contracts(cache, now):
+    rows = []
+    prices = await cache.mget(["ltp:" + str(token) for token in SPOTS.values()])
+    for name, value in zip(SPOTS, prices, strict=True):
+        if not value:
+            bars = await cache.lrange(f"ohlc:{SPOTS[name]}:ONE_MINUTE", -1, -1)
+            value = json.loads(bars[-1])["close"] if bars else None
+        if not value:
+            continue
+        async with primary() as db:
+            found = await universe(db, name, float(value), now.date())
+        rows.extend(
+            (
+                name,
+                str(i.token),
+                str(i.expiry),
+                float(i.strike),
+                i.option_type.value,
+                i.lot_size,
+            )
+            for i in found
+        )
+    return rows
+
+
+async def capture(cache, items, now=None):
+    values = await cache.mget(
+        ["tick:" + i[1] for i in items] + ["ltp:" + str(k) for k in SPOTS.values()]
+    )
+    now = now or datetime.now(IST)
+    spots = dict(zip(SPOTS, values[len(items) :], strict=True))
+    data = []
+    for item, v in zip(items, values[: len(items)], strict=True):
+        try:
+            tick = json.loads(v) if v else {}
+            if not isinstance(tick, dict):
+                tick = {}
+            data.append(sample(now, item, tick, spots[item[0]]))
+        except (TypeError, ValueError, OverflowError):
+            data.append(sample(now, item, {}, spots[item[0]]))
+    return data
+
+
+def store_batch(root, rows):
+    if shutil.disk_usage(root).free < 5 * 1024**3:
+        raise RuntimeError("Below 5 GiB reserve")
+    with closing(connect(root)) as db:
+        record(db, rows)
+
+
+async def recorder(state, cache):
+    items = []
+    last = None
+    while True:
+        now = datetime.now(IST)
+        try:
+            if (
+                not last
+                or not items
+                or last.date() != now.date()
+                or (now - last).total_seconds() >= (60 if in_session(now) else 600)
+            ):
+                items = await contracts(cache, now)
+                last = now
+            if in_session(now):
+                rows = await capture(cache, items)
+                await asyncio.to_thread(store_batch, ROOT, rows)
+                state.capture = {
+                    "mode": "Recording",
+                    "contracts": len(items),
+                    "fresh": sum(r[-1] for r in rows),
+                    "tokens": [r[1] for r in rows if r[-1]],
+                    "received": sum(bool(r[15]) for r in rows),
+                    "at": now.isoformat(),
+                }
+            else:
+                state.capture = {
+                    "mode": "Outside session",
+                    "contracts": len(items),
+                    "fresh": None,
+                    "received": None,
+                    "at": now.isoformat(),
+                }
+        except Exception as e:  # noqa: BLE001 - isolate recorder failures
+            state.capture = {
+                "mode": "Unavailable",
+                "error": type(e).__name__,
+                "at": now.isoformat(),
+            }
+            last = None
+            LOG.warning("Recorder unavailable: %s", type(e).__name__)
+        await asyncio.sleep(10 if in_session(now) else 20)
+
+
+async def read_book(source, label, since, now):
+    async with source as db:
+        b = await snapshot(db, label, since, now)
+        ids = [int(t["id"].split("-P")[-1]) for t in b["positions"]]
+        tags = {}
+        if ids:
+            tags = {
+                k: bool((v or {}).get("momentum_fallback"))
+                for k, v in await db.execute(
+                    select(PaperPosition.id, PaperPosition.entry_indicators).where(
+                        PaperPosition.id.in_(ids)
+                    )
+                )
+            }
+        for t in b["positions"]:
+            t["fallback"] = tags[int(t["id"].split("-P")[-1])]
+        return b
+
+
+async def fetch(client, key):
+    try:
+        response = await client.get("http://127.0.0.1:" + URLS[key])
+        response.raise_for_status()
+        return response.json()
+    except (httpx.HTTPError, ValueError):
+        return {}
+
+
+def health(parts, books, cap, now):
+    issues = []
+    h = parts["health"]
+    if (
+        h.get("status") != "ok"
+        or h.get("redis") != "ok"
+        or not h.get("feed_connected")
+        or not h.get("session_valid")
+    ):
+        issues.append("Check backend, Redis or broker session")
+    if h.get("low_disk"):
+        issues.append("Low disk space")
+    monitor = parts["monitor"]
+    for label, b in books.items():
+        for t in b["positions"]:
+            if (
+                t["open"]
+                and in_session(now)
+                and t["token"] not in cap.get("tokens", [])
+            ):
+                issues.append(label + " open contract missing fresh quote")
+    if in_session(now) and now.strftime("%H:%M") >= "09:20":
+        for k in ("trial", "shadow"):
+            if parts[k].get("state") != "Monitoring":
+                issues.append(k + " not monitoring during session")
+    for k, limit in [("monitor", 120), ("trial", 40), ("shadow", 40)]:
+        d = parts[k]
+        if not d.get("updated") or (now - local(d["updated"])).total_seconds() > limit:
+            issues.append(k + " heartbeat stale or missing")
+        if k != "monitor" and d.get("state") not in (
+            "Monitoring",
+            "Waiting for weekday session",
+        ):
+            issues.append(k + " worker paused or unavailable")
+    if not monitor.get("runner", {}).get("runner_running"):
+        issues.append("Original runner unavailable")
+    issues.extend(str(x) for x in monitor.get("alerts", []))
+    if (
+        cap.get("error")
+        or not cap.get("at")
+        or (now - local(cap["at"])).total_seconds() > 45
+    ):
+        issues.append("Recorder unavailable or stale")
+    if now.strftime("%H:%M") >= "09:05" and (
+        cap.get("contracts") != 168 or h.get("subscriptions") != 173
+    ):
+        issues.append("Check option coverage and subscriptions")
+    if in_session(now):
+        if not cap.get("received"):
+            issues.append("No option ticks")
+        if now.strftime("%H:%M") >= "09:20" and (cap.get("fresh") or 0) < 168:
+            issues.append("Incomplete fresh bid/ask coverage")
+        if monitor.get("market", {}).get("status") != "OK":
+            issues.append("Check candle and quote integrity")
+    for label in BOOKS:
+        if label not in books:
+            issues.append(label + " ledger unreadable")
+            continue
+        b = books[label]
+        issues.extend(label + " / " + x for x in b["guards"])
+        if (
+            in_session(now)
+            and "09:20" <= now.strftime("%H:%M") < "15:25"
+            and (not b["cycle"] or (now - local(b["cycle"])).total_seconds() > 180)
+        ):
+            issues.append(label + " cycle stale")
+        for t in b["positions"]:
+            if t["open"] and now.strftime("%H:%M") >= "15:16":
+                issues.append(label + " still open after square-off")
+            if (
+                not t["open"]
+                and abs(t["gross"] - t["tax"] - t["brokerage"] - t["net"]) > 0.02
+            ):
+                issues.append(label + " net mismatch " + t["id"])
+    return list(dict.fromkeys(issues))
+
+
+def daily(data, day):
+    report = {}
+    for k, b in data.items():
+        trades = [t for t in b["trades"] if t["entry"][:10] == day]
+        skipped = [s for s in b["skipped"] if s["at"][:10] == day]
+        report[k] = {
+            "metrics": metrics(trades),
+            "trades": trades,
+            "skips": skipped,
+            "gates": b["gates"],
+            "evaluated": b["evaluated"],
+            "signals": sum(1 for s in b["signal_times"] if s[:10] == day),
+        }
+    return report
+
+
+def archive(db, now, data, issues, cap):
+    day = str(now.date())
+    hm = now.strftime("%H:%M")
+    if now.weekday() < 5:
+        for slot in SLOTS:
+            due = now.replace(
+                hour=int(slot[:2]), minute=int(slot[3:]), second=0, microsecond=0
+            )
+            if 0 <= (now - due).total_seconds() < 120:
+                db.execute(
+                    "INSERT OR IGNORE INTO checks VALUES(?,?,?,?)",
+                    (day, slot, now.isoformat(), json.dumps(issues)),
+                )
+        if (
+            hm >= "15:35"
+            and not db.execute("SELECT 1 FROM reports WHERE day=?", (day,)).fetchone()
+        ):
+            report = daily(data, day)
+            checks = {
+                k: json.loads(v)
+                for k, v in db.execute(
+                    "SELECT slot,result FROM checks WHERE day=?", (day,)
+                )
+            }
+            start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+            rows, minutes = db.execute(
+                "SELECT count(*),count(distinct cast(at/60 as int)) FROM quotes WHERE at>=? AND valid=1",
+                (start,),
+            ).fetchone()
+            coverage = {"valid_samples": rows, "minutes_with_quotes": minutes}
+            eligible = (
+                len(report) == 3
+                and all(
+                    b["evaluated"] and not b["metrics"]["open"] for b in report.values()
+                )
+                and not issues
+                and len(checks) == len(SLOTS)
+                and minutes >= 350
+            )
+            body = {
+                "day": day,
+                "created": now.isoformat(),
+                "books": report,
+                "alerts": issues,
+                "recorder": cap,
+                "coverage": coverage,
+                "checks": checks,
+                "eligible": eligible,
+            }
+            db.execute(
+                "INSERT INTO reports VALUES(?,?)",
+                (day, json.dumps(body, allow_nan=False)),
+            )
+        db.commit()
+    checks = {
+        slot: {"at": at, "alerts": json.loads(alerts)}
+        for slot, at, alerts in db.execute(
+            "SELECT slot,at,result FROM checks WHERE day=?", (day,)
+        )
+    }
+    schedule = [
+        {"slot": k, "task": v, "check": checks.get(k)} for k, v in SLOTS.items()
+    ]
+    records = []
+    dates = []
+    for d, body in db.execute("SELECT day,body FROM reports ORDER BY day"):
+        r = json.loads(body)
+        dates.append({"day": d, "eligible": r["eligible"]})
+        if r["eligible"]:
+            records.append(
+                {"day": d, **{k: v["metrics"]["net"] for k, v in r["books"].items()}}
+            )
+    return schedule, dates, walk(records)
+
+
+def build(root, parts, books, cap, since, now):
+    issues = health(parts, books, cap, now)
+    if now.strftime("%H:%M") >= "15:35" and now.weekday() < 5:
+        for k, b in books.items():
+            if not b["evaluated"]:
+                issues.append(k + " no strategy evaluations today")
+    with closing(connect(root)) as db:
+        data = analyse(db, books, now)
+        for k, b in books.items():
+            data[k]["signal_times"] = [s["at"] for s in b["signals"]]
+        schedule, reports, validation = archive(db, now, data, issues, cap)
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        samples = db.execute(
+            "SELECT count(*) FROM quotes WHERE at>=?", (start.timestamp(),)
+        ).fetchone()[0]
+        latest = [
+            dict(r)
+            for r in db.execute(
+                "SELECT * FROM quotes WHERE at=(SELECT max(at) FROM quotes WHERE at>=?) ORDER BY name,expiry,strike,side",
+                (start.timestamp(),),
+            )
+        ]
+    return {
+        "service": "intelligence",
+        "updated": now.isoformat(),
+        "since": since.isoformat(),
+        "live": in_session(now),
+        "books": data,
+        "matched": compare(books),
+        "recorder": {**cap, "samples": samples, "latest": latest},
+        "alerts": issues,
+        "health": parts["health"].get("status"),
+        "subscriptions": parts["health"].get("subscriptions"),
+        "schedule": schedule,
+        "reports": reports,
+        "validation": validation,
+        "today": daily(data, str(now.date())),
+    }
+
+
+async def watch(state, client, engines):
+    since = None
+    while not state.capture:
+        await asyncio.sleep(0.2)
+    while True:
+        try:
+            results = await asyncio.gather(*(fetch(client, k) for k in URLS))
+            parts = dict(zip(URLS, results, strict=True))
+            if parts["shadow"].get("since") and parts["trial"].get("since"):
+                since = max(local(parts[k]["since"]) for k in ("shadow", "trial"))
+            if not since:
+                raise RuntimeError("Waiting for comparison start")
+            now = datetime.now(IST)
+            sources = [primary(), *(trial(e) for e in engines)]
+            found = await asyncio.gather(
+                *(
+                    read_book(src, label, since, now)
+                    for src, label in zip(sources, BOOKS, strict=True)
+                ),
+                return_exceptions=True,
+            )
+            books = {
+                label: b
+                for label, b in zip(BOOKS, found, strict=True)
+                if isinstance(b, dict)
+            }
+            state.data = await asyncio.to_thread(
+                build, ROOT, parts, books, state.capture, since, now
+            )
+        except Exception as e:
+            LOG.exception("Snapshot unavailable")
+            state.data = {
+                "service": "intelligence",
+                "alerts": ["Snapshot unavailable / " + type(e).__name__],
+            }
+        await asyncio.sleep(30)
+
+
+@asynccontextmanager
+async def lifespan(app):
+    prepare(ROOT)
+    app.state.capture = {}
+    app.state.data = {"service": "intelligence", "alerts": ["Starting"]}
+    engines = [readonly(p) for p in (TRIAL, SHADOW)]
+    cache = redis.from_url(
+        settings.REDIS_URL,
+        decode_responses=True,
+        socket_timeout=2,
+        socket_connect_timeout=3,
+        max_connections=2,
+    )
+    async with httpx.AsyncClient(timeout=4, trust_env=False) as client:
+        tasks = [
+            asyncio.create_task(recorder(app.state, cache)),
+            asyncio.create_task(watch(app.state, client, engines)),
+        ]
+        try:
+            yield
+        finally:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            await cache.aclose()
+            for e in engines:
+                await e.dispose()
+
+
+app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+
+@app.get("/")
+async def home():
+    return FileResponse(Path(__file__).with_suffix(".html"))
+
+
+@app.get("/status")
+async def status():
+    return app.state.data
+
+
+@app.get("/report/{day}")
+def report(day: date):
+    with closing(connect(ROOT)) as db:
+        row = db.execute("SELECT body FROM reports WHERE day=?", (str(day),)).fetchone()
+    if not row:
+        raise HTTPException(404, "No report")
+    return json.loads(row[0])
+
+
+@app.get("/quotes/{token}")
+def quotes(token: int):
+    with closing(connect(ROOT)) as db:
+        return [
+            dict(row)
+            for row in db.execute(
+                "SELECT * FROM quotes WHERE token=? ORDER BY at DESC LIMIT 200",
+                (str(token),),
+            )
+        ]
+
+
+if __name__ == "__main__":
+    with socket.socket() as sock:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind(("127.0.0.1", 8023))
+        uvicorn.Server(uvicorn.Config(app, access_log=False)).run(sockets=[sock])

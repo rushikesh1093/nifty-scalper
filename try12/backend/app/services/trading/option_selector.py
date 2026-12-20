@@ -608,6 +608,7 @@ def score_candidate(
     target_pct:  float,
     tp:          Optional[TradingParams] = None,
     max_premium: Optional[float] = None,
+    strike_steps: Optional[tuple[int, ...]] = None,
 ) -> tuple[Optional[ScoredCandidate], FilterResult]:
     """
     Run the hard filters on ONE tick, then score the survivors.
@@ -636,10 +637,12 @@ def score_candidate(
     if spot and step and inst.strike is not None:
         atm = round(spot / step) * step
         otm_steps = round(((inst.strike - atm) if opt_type_str == "CE" else (atm - inst.strike)) / step)
-        if not 0 <= otm_steps <= tp.max_otm_strikes:
+        allowed = range(tp.max_otm_strikes + 1) if strike_steps is None else strike_steps
+        if otm_steps not in allowed:
+            limit = f"0..{tp.max_otm_strikes}" if strike_steps is None else str(strike_steps)
             return None, _reject(ReasonCode.CONTRACT_UNSUITABLE,
                                  f"strike {inst.strike:.0f} is {otm_steps:+d} strikes OTM of ATM "
-                                 f"{atm:.0f}; allowed 0..{tp.max_otm_strikes}")
+                                 f"{atm:.0f}; allowed {limit}")
 
     # ── STEP 1: Hard filters — binary pass/fail ───────────────────────────────
     hf = _hard_filter(
@@ -770,6 +773,10 @@ class OptionSelector:
     Evaluates all CE/PE candidates for a given signal and selects the best.
     Logs the full scoring table so you can audit every decision.
     """
+
+    def _strike_steps(self) -> Optional[tuple[int, ...]]:
+        """None keeps the configured ATM through max OTM range."""
+        return None
 
     async def select(
         self,
@@ -1019,6 +1026,7 @@ class OptionSelector:
                 target_pct  = target_pct,
                 tp          = tp,
                 max_premium = max_premium,
+                strike_steps = self._strike_steps(),
             )
             if cand is None:
                 _tally(rejections, hf.filter)

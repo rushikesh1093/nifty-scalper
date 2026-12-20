@@ -1,4 +1,4 @@
-"""Exercise both paper books without writing to either running account."""
+"""Exercise all three paper books without writing to any running account."""
 
 import sqlite3
 from contextlib import closing
@@ -15,7 +15,15 @@ from app.runtime.live import FrozenUserFlags
 from app.services.trading.wiring import wire_signal_handlers
 from app.strategies.base import SignalBus
 from app.strategies.strategies import build_strategies
-from scripts.forward_trial import TRIO, Market, TrialEngine, pe, sr
+from scripts.forward_trial import (
+    TRIO,
+    Market,
+    TrialEngine,
+    pe,
+    sr,
+    strategy_orchestrator,
+)
+from scripts.momentum_shadow import ShadowEngine, ShadowSelector, audit
 from tests.helpers import (
     IST,
     FakeInstruments,
@@ -72,7 +80,7 @@ def afternoon(rc, extra):
         )
 
 
-@pytest.mark.parametrize("trial", [False, True], ids=["current", "trial"])
+@pytest.mark.parametrize("book", ["current", "trial", "shadow"])
 @pytest.mark.parametrize(
     "name,stamp",
     [
@@ -80,12 +88,17 @@ def afternoon(rc, extra):
         (EMA, "2026-10-16T10:00"),
         (PM, None),
         (PM, "retry"),
+        (MOM, "fallback"),
     ],
 )
-def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, trial, name, stamp):
+def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, book, name, stamp):
     if not HISTORY.is_file() or not OPTIONS.is_file():
         pytest.skip("Local archives unavailable")
+    trial = book != "current"
     engine = TrialEngine() if trial else pe.paper_engine
+    if book == "shadow":
+        engine = ShadowEngine()
+        monkeypatch.setattr(pe, "option_selector", ShadowSelector())
     monkeypatch.setattr(pe, "paper_engine", engine)
     monkeypatch.setattr(sr, "paper_engine", engine)
     monkeypatch.setattr(SignalBus, "_handlers", [])
@@ -107,7 +120,28 @@ def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, trial, name, stamp)
         instruments=FakeInstruments([]),
     )
     extra = stamp == "retry"
-    if stamp and not extra:
+    fallback = stamp == "fallback"
+    if fallback:
+        # Recorded put signal. Control premiums so standard strikes exceed
+        # risk even after the trial retry. Only OTM2 fits the budget.
+        load_market(rc, "2026-10-14T13:00")
+        # Simulate the index moving lower after the bar closes. Without this
+        # move the plan stop can be tight enough to fit even premium 190.
+        close = feed.kv["ohlc:26000:ONE_MINUTE"][-1]["close"]
+        atm = round(close / 50) * 50
+        feed.put_tick("26000", close - 28)
+        for row in rc.instruments.rows:
+            px = 80 if row.strike == atm - 100 else 190
+            feed.put_tick(
+                row.token,
+                px,
+                bid=px - 0.05,
+                ask=px + 0.05,
+                oi=500000,
+                volume=200000,
+                age_s=2,
+            )
+    elif stamp and not extra:
         load_market(rc, stamp)
     else:
         afternoon(rc, extra)
@@ -123,14 +157,21 @@ def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, trial, name, stamp)
         ]
         assert len(signals) == 1 and signals[0].strategy_name == name, blocked
         positions = run(_rows(rc, PaperPosition))
-        if extra and not trial:
+        if (extra and not trial) or (fallback and book != "shadow"):
             assert not positions and any(
                 code == "SIZED_TO_ZERO" for code, _ in blocked
             ), blocked
             return
         assert len(positions) == 1, (signals[0].skip_reason, blocked)
         pos = positions[0]
-        assert bool(pos.entry_indicators.get("trial_retry")) == extra
+        regime = strategy_orchestrator.current_regime_v2("NIFTY")
+        retry_eligible = bool(regime and regime.data_ok and regime.vol == "NORMAL")
+        assert bool(pos.entry_indicators.get("trial_retry")) == (
+            extra or (fallback and retry_eligible)
+        )
+        assert bool(pos.entry_indicators.get("momentum_fallback")) == fallback
+        if fallback:
+            assert pos.strike == atm - 100 and pos.option_type == "PE"
         assert (
             pos.signal_id == signals[0].id and pos.token == signals[0].suggested_token
         )
@@ -149,9 +190,18 @@ def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, trial, name, stamp)
             closed.gross_pnl - 40 - closed.statutory_charges, 2
         )
         assert runner.find_strategy("NIFTY", name).open_positions == 0
+        if book == "shadow":
+
+            async def read_audit():
+                async with sqlite_db() as db:
+                    return await audit(db)
+
+            report = run(read_audit())
+            assert report["attempts"] == report["entries"] == int(fallback)
+            assert report["closed_net"] == (closed.net_pnl if fallback else 0)
         print(
             name,
-            trial,
+            book,
             pos.symbol,
             pos.actual_entry,
             closed.exit_reason,

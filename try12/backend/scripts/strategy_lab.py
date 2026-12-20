@@ -53,6 +53,9 @@ class Study(BaseModel):
         "baseline",
         "second",
         "strike",
+        "selector",
+        "fallback",
+        "momentum_fallback",
         "swing",
         "lock",
         "confirm",
@@ -92,7 +95,7 @@ def summary(rows):
     }
 
 
-def modeled(q, book, variant, capital, sessions, signals):
+def modeled(q, book, variant, capital, sessions, signals, stress=None):
     from app.research import pm_second as pm
     from app.research.quality80 import CFG, events, x
 
@@ -114,6 +117,14 @@ def modeled(q, book, variant, capital, sessions, signals):
     mode = {"spread": "double_spread", "low": "low_IV", "high": "high_IV"}.get(
         variant, "profile"
     )
+    if stress:
+        mode = stress
+    compare = variant in ("expanded", "intelligent")
+    if compare:
+        from app.research import selector_lab
+
+        timeline = selector_lab.history(es, sessions)
+        calendar = selector_lab.expiries(sessions)
     params = b.budget_params(80000)
     params = replace(params, capital=capital, max_daily_loss=capital * 0.03)
     if params.validate():
@@ -125,6 +136,22 @@ def modeled(q, book, variant, capital, sessions, signals):
     paths = {}
 
     def ranked(e, at, expiry, iv, width, p, fraction, qty):
+        if compare:
+            key = e["at"], e["name"]
+            choices, candidates[key] = selector_lab.rank(
+                e,
+                at,
+                expiry,
+                iv,
+                width,
+                p,
+                fraction,
+                qty,
+                variant,
+                timeline[key],
+                calendar,
+            )
+            return choices
         choices = original(e, at, expiry, iv, width, p, fraction, qty)
         if CFG.extra and e["name"] == EMA:
             choices = x.cheaper_first(original, 1, (EMA,), extra=True)(
@@ -149,6 +176,24 @@ def modeled(q, book, variant, capital, sessions, signals):
         ]
         return choices
 
+    # Trial retries are consecutive events. Defer any widening to the last
+    # attempt, keeping its existing stop settings and expiry.
+    final_attempt = {(e["at"], e["name"]): e for e in es}
+
+    def widen(e, at, expiry, iv, width, p, fraction, qty):
+        from app.research.selector_lab import fallback_choices
+
+        key = e["at"], e["name"]
+        if variant == "momentum_fallback" and e["name"] != MOM:
+            return []
+        if final_attempt[key] is not e:
+            return []
+        extra = fallback_choices(e, at, expiry, iv, width, p, fraction, qty)
+        candidates[key].extend(
+            {"strike": c.strike, "mid": c.ltp, "fallback": True} for c in extra
+        )
+        return extra
+
     def trace(e, *args):
         points = []
 
@@ -168,7 +213,18 @@ def modeled(q, book, variant, capital, sessions, signals):
         patch.object(b, "walk", trace),
     ):
         rows, log = (
-            b.run(es, sessions, capital, mode, *x.MODES[mode]) if es else ([], [])
+            b.run(
+                es,
+                sessions,
+                capital,
+                mode,
+                *x.MODES[mode],
+                sizing_fallback=widen
+                if variant in ("fallback", "momentum_fallback")
+                else None,
+            )
+            if es
+            else ([], [])
         )
     pm.check(rows)
     days = Counter()
@@ -197,6 +253,7 @@ def modeled(q, book, variant, capital, sessions, signals):
             "at": e["at"],
             "strategy": e["name"],
             "result": d["result"],
+            "fallback_reason": d.get("fallback_reason"),
             "move": move,
             "choices": candidates.get(key, []),
             "budget": d.get("premium_budget"),
@@ -259,7 +316,9 @@ def model(q, books):
     }
     signals = [e for e in signals if date.fromisoformat(e["at"][:10]) in days]
     variants = [("baseline", q.capital)]
-    if q.experiment == "capital":
+    if q.experiment == "selector":
+        variants += [("expanded", q.capital), ("intelligent", q.capital)]
+    elif q.experiment == "capital":
         variants += [("capital", k) for k in (50000, 80000, 100000) if k != q.capital]
     elif q.experiment == "stress":
         variants += [(v, q.capital) for v in ("spread", "low", "high")]

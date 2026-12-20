@@ -32,6 +32,7 @@ pydantic-settings==2.2.1
 numpy==1.26.4
 
 # Utilities
+psutil==6.0.0
 python-dateutil==2.9.0
 pytz==2024.1
 

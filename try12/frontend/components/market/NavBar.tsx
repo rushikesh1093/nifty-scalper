@@ -1,9 +1,10 @@
 "use client";
-import { CandlestickChart, Activity, FlaskConical, BookOpen, ListChecks, TrendingUp, Columns2, ArrowUpRight } from "lucide-react";
+import { CandlestickChart, Activity, FlaskConical, BookOpen, ListChecks, TrendingUp, LayoutDashboard } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
 const LINKS = [
+  { href: "/workspace", icon: LayoutDashboard, label: "Workspace" },
   { href: "/",        icon: CandlestickChart, label: "Market"       },
   { href: "/trading", icon: Activity, label: "Trading"      },
   { href: "/backtest", icon: FlaskConical, label: "Strategy Lab"    },
@@ -38,17 +39,7 @@ export function NavBar() {
             </li>
           );
         })}
-        <li className="flex">
-          <a href="http://127.0.0.1:8020/" className="nav-link" aria-label="Paper monitor">
-            <Activity size={16} aria-hidden="true" className="sm:hidden lg:block" />Monitor
-          </a>
-        </li>
       </ul>
-      <a href="http://127.0.0.1:8018/" className="compare-link" aria-label="Forward test · compare paper accounts">
-        <Columns2 size={16} aria-hidden="true" />
-        <span>Forward<span className="hidden lg:inline"> test</span></span>
-        <ArrowUpRight size={14} className="hidden lg:block" aria-hidden="true" />
-      </a>
     </nav>
   );
 }

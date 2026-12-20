@@ -22,7 +22,8 @@ function resolveApiBase(raw: string | undefined): { base: string; warning: strin
 const resolved = resolveApiBase(process.env.NEXT_PUBLIC_API_URL);
 
 /** Versioned API root, e.g. http://localhost:8000/api/v1 */
-export const API_BASE = resolved.base;
+export const API_BASE = typeof window !== "undefined" && ["localhost", "127.0.0.1"].includes(window.location.hostname) && /^http:\/\/(localhost|127\.0\.0\.1):8000\//.test(resolved.base)
+  ? window.location.origin + "/api/v1" : resolved.base;
 /** App root (where /health is mounted — main.py, not under /api/v1). */
 export const ROOT_BASE = API_BASE.replace(/\/api\/v1\/?$/, "");
 /** Non-null when the configured env URL was rejected; render once as a banner. */

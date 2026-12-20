@@ -1,4 +1,5 @@
 "use client";
+import { localSocket } from "@/lib/socketBase";
 import { useQuery } from "@tanstack/react-query";
 import { getSignals } from "@/lib/tradingApi";
 import { formatPrice, cn } from "@/lib/utils";
@@ -42,7 +43,7 @@ export function SignalsTable() {
   const retryRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const refetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
-    const WS = process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8000/api/v1";
+    const WS = localSocket(process.env.NEXT_PUBLIC_WS_URL || "ws://localhost:8000/api/v1");
     let cancelled = false;
 
     function connect() {

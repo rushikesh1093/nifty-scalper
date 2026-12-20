@@ -106,8 +106,18 @@ def walk(e, session, history, c, stop, iv, width, p):
     raise RuntimeError("missing exit")
 
 
+def _ranked_contracts(choices, result, sizing_fallback, args):
+    # The caller stops on the first valid fill. Never widen on quote or daily gates.
+    yield from choices
+    if sizing_fallback and result["result"] in ("SIZED_TO_ZERO", "STRATEGY_RISK_LIMIT"):
+        alternatives = sizing_fallback(*args)
+        if alternatives:
+            result["fallback_reason"] = result["result"]
+            yield from alternatives
+
+
 def run(events, sessions, capital, scenario, scale, width, *, diagnostic=False,
-        risk_kelly=False):
+        risk_kelly=False, sizing_fallback=None):
     """Diagnostic books isolate entry/exit quality with fixed sizing and no evidence lock."""
     p = budget_params(capital)
     clock = ReplayClock(datetime.fromisoformat(events[0]["at"]))
@@ -174,7 +184,8 @@ def run(events, sessions, capital, scenario, scale, width, *, diagnostic=False,
             signal = SimpleNamespace(exit_plan=e["plan"],sl_pct=e.get("sl_pct", .20),
                                      target_pct=e.get("target_pct", .40))
             result["result"]="NO_CONTRACT"
-            for c in choices:
+            for c in _ranked_contracts(choices, result, sizing_fallback,
+                                       (e, at, e["expiry"], iv, width, p, fraction, qty)):
                 gate = risk_gate.size_contract(signal,c,fraction=fraction,regime_multiplier=1,
                                                used=0,realised=daily)
                 if gate.allowed:

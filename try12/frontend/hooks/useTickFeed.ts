@@ -1,4 +1,5 @@
 "use client";
+import { localSocket } from "@/lib/socketBase";
 import { useEffect, useState } from "react";
 import { useMarketStore } from "@/lib/store";
 import type { FeedStatusKind, Tick } from "@/types/market";
@@ -23,7 +24,7 @@ function resolveWsBase(raw: string | undefined): string {
   }
 }
 
-export const TICK_WS_BASE = resolveWsBase(process.env.NEXT_PUBLIC_WS_URL);
+export const TICK_WS_BASE = localSocket(resolveWsBase(process.env.NEXT_PUBLIC_WS_URL));
 
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_CAP_MS = 30_000;
