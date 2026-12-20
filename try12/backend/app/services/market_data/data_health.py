@@ -86,6 +86,7 @@ def candle_checks(candles: Iterable[dict], now: datetime) -> dict:
 def quote_checks(ticks: dict[str, Optional[dict]], now: datetime, stale_s: float,
                  max_spread_pct: float) -> dict:
     """Checks on the cached ticks of the subscribed tokens ({token: tick or None})."""
+    from app.services.trading.fills import tick_age_seconds
     n = missing = stale = crossed = one_sided = wide = 0
     latencies: list[float] = []
     worst: list[dict] = []
@@ -98,7 +99,7 @@ def quote_checks(ticks: dict[str, Optional[dict]], now: datetime, stale_s: float
             ts = datetime.fromisoformat(str(tick.get("ts")))
             if ts.tzinfo is None:
                 ts = ts.replace(tzinfo=timezone.utc)
-            age = (now - ts).total_seconds()
+            age = tick_age_seconds(tick, now)
         except (TypeError, ValueError):
             age = None
         if age is None or age > stale_s:

@@ -692,6 +692,12 @@ async def enter(db, *, run_id: str, trading_day: date, capital_used: float,
                        f"the exposure limit of ₹{exposure_cap:.0f}",
                        advisory_used=advisory_used, locked_used=locked_used,
                        amount=capital_used, capital=cfg.capital, exposure_cap=exposure_cap)
+        if params().forward_trio:
+            from app.services.trading.mode_manager import mode_manager
+            halted, why = await mode_manager.kill_switch_state()
+            if halted:
+                await db.rollback()
+                return _no(Stage.RISK_GATE, ReasonCode.KILL_SWITCH, f"Paused during selection: {why}")
         result = await insert(db)
         await db.commit()                         # releases the advisory lock
         return GateDecision(allowed=True, stage=Stage.ENTRY, code=None, reason="", result=result)

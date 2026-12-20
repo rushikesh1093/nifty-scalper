@@ -131,6 +131,7 @@ async def recorder(state, cache):
                 await asyncio.to_thread(store_batch, ROOT, rows)
                 state.capture = {
                     "mode": "Recording",
+                    "expected": [i[1] for i in items],
                     "contracts": len(items),
                     "fresh": sum(r[-1] for r in rows),
                     "tokens": [r[1] for r in rows if r[-1]],
@@ -184,6 +185,18 @@ async def fetch(client, key):
         return {}
 
 
+def coverage(backend, cap):
+    expected = set(cap.get("expected", []))
+    if not expected or "sent_nfo" not in backend:
+        return None
+    sent = set(backend["sent_nfo"])
+    fresh = set(cap.get("tokens", []))
+    return {"expected": len(expected), "sent": len(expected & sent),
+            "fresh": len(expected & fresh),
+            "missing": sorted(expected - sent),
+            "unpriced": sorted((expected & sent) - fresh)}
+
+
 def health(parts, books, cap, now):
     issues = []
     h = parts["health"]
@@ -194,6 +207,14 @@ def health(parts, books, cap, now):
         or not h.get("session_valid")
     ):
         issues.append("Check backend, Redis or broker session")
+    current = coverage(h, cap)
+    if in_session(now) and current and current["missing"]:
+        issues.append(f'{len(current["missing"])} current option tokens missing from subscription sends')
+    writer = h.get("writer")
+    if writer and (not writer["running"] or writer["commit_uncertain"]):
+        issues.append("Tick writer stopped or commit unconfirmed")
+    if writer and (writer["dropped"] or writer["cache_errors"]):
+        issues.append("Tick or candle delivery gap since startup")
     if h.get("low_disk"):
         issues.append("Low disk space")
     monitor = parts["monitor"]
@@ -314,6 +335,7 @@ def archive(db, now, data, issues, cap):
                 )
                 and not issues
                 and len(checks) == len(SLOTS)
+                and not any(checks.values())
                 and minutes >= 350
             )
             body = {
@@ -385,6 +407,8 @@ def build(root, parts, books, cap, since, now):
         "alerts": issues,
         "health": parts["health"].get("status"),
         "subscriptions": parts["health"].get("subscriptions"),
+        "coverage": coverage(parts["health"], cap),
+        "writer": parts["health"].get("writer"),
         "schedule": schedule,
         "reports": reports,
         "validation": validation,

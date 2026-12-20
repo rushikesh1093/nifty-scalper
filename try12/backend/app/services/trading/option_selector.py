@@ -264,6 +264,7 @@ class ScoredCandidate:
 
     # Hard filter result (always passed=True for candidates that reach scoring)
     filter_result: FilterResult = None
+    source_tick: Optional[dict] = None
 
     @property
     def selected(self) -> bool:
@@ -719,6 +720,7 @@ def score_candidate(
         score_expiry    = round(s_expiry, 2),
         score_price_beh = round(s_pbehav, 2),
         tick_age_s      = age,
+        source_tick     = dict(tick),
         filter_result   = hf,
     )
     return cand, hf

@@ -289,6 +289,10 @@ def test_watchlist_uses_closed_spot_history_when_quotes_fail(monkeypatch):
     monkeypatch.setattr(mm.angel_client, "get_ltp", AsyncMock(side_effect=TimeoutError))
     candles = [{"timestamp": "2026-10-23 15:29:00", "close": 25400},
                {"timestamp": "2026-10-24 11:00:00", "close": 26000}]
+    for candle in candles:
+        px = candle["close"]
+        candle.update(open=px, low=px, high=px)
+    candles.append(dict(candles[0], timestamp="2026-10-23 15:29:00", high=1))
     monkeypatch.setattr(mm.redis_cache, "get_candles", AsyncMock(return_value=candles))
     assert run(mm.MarketManager()._get_spot_ltp("NIFTY")) == 25400
 
@@ -422,6 +426,8 @@ def test_rest_futures_volume_is_scaled_to_feed_units_and_the_open_minute_dropped
             {"timestamp": (now - timedelta(minutes=1)).astimezone(ist).isoformat(), "volume": 150},
             {"timestamp": now.astimezone(ist).isoformat(), "volume": 20}]          # still forming
     rows.append({"timestamp": now.replace(hour=9, minute=14), "volume": 50})
+    for row in rows:
+        row.update(open=1, high=2, low=1, close=2)
     m = mm.MarketManager()
 
     async def _lot(token):

@@ -56,8 +56,9 @@ def test_rest_history_fills_missing_minutes_and_keeps_live_ones(ohlc_db):
     run(live())
 
     rest = [{"token": "26000", "symbol": "NIFTY", "interval": "ONE_MINUTE",
-             "timestamp": f"2026-10-29T09:{m}:00+05:30", "open": 1, "high": 2, "low": 0.5,
+             "timestamp": f"2026-10-29T09:{m}:00+05:30", "open": 1, "high": 20, "low": 0.5,
              "close": float(m), "volume": 0} for m in (15, 16, 17)]
+    assert run(mm.fill_ohlc_gaps([dict(rest[0], high=2)], "NSE")) == 0
     assert run(mm.fill_ohlc_gaps(rest, "NSE")) == 3
     assert run(mm.fill_ohlc_gaps(rest, "NSE")) == 3            # second run: no duplicates
     assert _rows(ohlc_db) == [(datetime(2026, 10, 29, 3, 45), 15.0),

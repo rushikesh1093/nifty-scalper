@@ -79,6 +79,13 @@ class RedisCache:
 
     # ── Full tick ─────────────────────────────────────────────────────────────
 
+    async def set_snapshot(self, token: str, tick: dict):
+        """Publish compatibility LTP and full quote in one Redis transaction."""
+        async with self._r().pipeline(transaction=True) as pipe:
+            pipe.setex(f"ltp:{token}", TTL_TICK, str(tick["ltp"]))
+            pipe.setex(f"tick:{token}", TTL_TICK, json.dumps(tick, allow_nan=False))
+            await pipe.execute()
+
     async def set_tick(self, token: str, tick_data: dict):
         await self._r().setex(f"tick:{token}", TTL_TICK, json.dumps(tick_data))
 

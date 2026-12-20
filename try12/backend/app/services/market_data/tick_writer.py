@@ -5,6 +5,7 @@ Also builds rolling 1-minute OHLC candles in memory.
 """
 import asyncio
 import logging
+import math
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -39,6 +40,9 @@ class CandleBuilder:
     def __init__(self):
         # token → {open, high, low, close, volume, oi, bucket_start, _base, _cum}
         self._candles: dict[str, dict] = {}
+        self._latest = {}
+        self._exchange = {}
+        self.rejected = 0
 
     def update(self, tick: TickData) -> Optional[dict]:
         """
@@ -49,6 +53,17 @@ class CandleBuilder:
         # if a non-UTC aware value slips through, instead of relabelling it.
         now = tick.received_at.astimezone(timezone.utc).replace(second=0, microsecond=0)
         token = tick.token
+        if (not math.isfinite(tick.ltp) or tick.ltp <= 0 or (tick.volume or 0) < 0
+                or tick.received_at < self._latest.get(token, tick.received_at)
+                or (tick.exchange_ts and (
+                    tick.exchange_ts < self._exchange.get(token, 0)
+                    or tick.exchange_ts > tick.received_at.timestamp() * 1000
+                    or tick.exchange_ts < now.timestamp() * 1000))):
+            self.rejected += 1
+            return None
+        self._latest[token] = tick.received_at
+        if tick.exchange_ts:
+            self._exchange[token] = tick.exchange_ts
         completed = None
 
         if token in self._candles:
@@ -120,11 +135,18 @@ class TickWriter:
         self._queue: asyncio.Queue[TickData] = asyncio.Queue(maxsize=10_000)
         self._candle_builder = CandleBuilder()
         self._running = False
+        self._pending = []
+        self.failures = self.dropped = self.cache_errors = 0
+        self.commit_uncertain = False
         self._task: Optional[asyncio.Task] = None
         # Symbol lookup: token → symbol (populated lazily from ticks)
         self._token_symbol: dict[str, str] = {}
 
     async def start(self):
+        if self.commit_uncertain:
+            raise RuntimeError("Reconcile uncertain commit before restarting writer")
+        if self._task and not self._task.done():
+            return
         self._running = True
         self._task = asyncio.create_task(self._worker())
         logger.info("TickWriter started.")
@@ -132,7 +154,7 @@ class TickWriter:
     async def stop(self):
         self._running = False
         if self._task:
-            self._task.cancel()
+            await self._task
         # Flush remaining ticks
         await self._flush()
         logger.info("TickWriter stopped.")
@@ -142,40 +164,53 @@ class TickWriter:
         try:
             self._queue.put_nowait(tick)
         except asyncio.QueueFull:
+            self.dropped += 1
             logger.warning("TickWriter queue full — dropping tick for token %s", tick.token)
 
     async def _worker(self):
         """Main drain loop: collect ticks and flush in batches."""
-        buffer: list[TickData] = []
-        last_flush = asyncio.get_event_loop().time()
+        while self._running or not self._queue.empty():
+            if not self._pending:
+                try:
+                    self._pending.append(await asyncio.wait_for(self._queue.get(), FLUSH_INTERVAL))
+                except asyncio.TimeoutError:
+                    continue
+                deadline = asyncio.get_running_loop().time() + FLUSH_INTERVAL
+                while self._running and len(self._pending) < BATCH_SIZE:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        break
+                    try:
+                        self._pending.append(await asyncio.wait_for(self._queue.get(), remaining))
+                    except asyncio.TimeoutError:
+                        break
+            await self._persist_pending()
+        await self._flush()
 
-        while self._running:
+    async def _persist_pending(self):
+        while self._pending:
             try:
-                # Wait up to FLUSH_INTERVAL for a tick
-                tick = await asyncio.wait_for(self._queue.get(), timeout=FLUSH_INTERVAL)
-                buffer.append(tick)
-
-                # Drain any immediately available ticks
-                while not self._queue.empty() and len(buffer) < BATCH_SIZE:
-                    buffer.append(self._queue.get_nowait())
-
-                now = asyncio.get_event_loop().time()
-                if len(buffer) >= BATCH_SIZE or (now - last_flush) >= FLUSH_INTERVAL:
-                    await self._flush_buffer(buffer)
-                    buffer.clear()
-                    last_flush = now
-
-            except asyncio.TimeoutError:
-                if buffer:
-                    await self._flush_buffer(buffer)
-                    buffer.clear()
-                    last_flush = asyncio.get_event_loop().time()
-            except asyncio.CancelledError:
-                break
-            except Exception as exc:
-                logger.error("TickWriter worker error: %s", exc, exc_info=True)
+                await self._flush_buffer(list(self._pending))
+            except Exception:
+                self.failures += 1
+                if self.commit_uncertain or not self._running:
+                    raise
+                logger.exception("Retrying uncommitted tick batch")
+                await asyncio.sleep(1)
+            else:
+                self._pending.clear()
 
     async def _flush_buffer(self, ticks: list[TickData]):
+        # Stage only touched buckets. Failed transactions cannot advance aggregation.
+        import copy
+        builder = copy.copy(self._candle_builder)
+        builder._candles = dict(builder._candles)
+        builder._latest = dict(builder._latest)
+        builder._exchange = dict(builder._exchange)
+        for token in {t.token for t in ticks}:
+            if token in builder._candles:
+                builder._candles[token] = dict(builder._candles[token])
+        publish = []
         tick_rows   = []
         candle_rows = []
 
@@ -199,7 +234,7 @@ class TickWriter:
                 "timestamp":    tick.received_at,
             })
 
-            completed = self._candle_builder.update(tick)
+            completed = builder.update(tick)
             if completed:
                 # Keep raw ticks, but a weekend or pre-open quote must not evict
                 # indicator history. Check the bucket being closed, not the new
@@ -220,10 +255,7 @@ class TickWriter:
                     "volume":    completed["volume"],
                     "oi":        completed["oi"],
                 }
-                try:
-                    await redis_cache.push_candle(completed["token"], "ONE_MINUTE", redis_candle)
-                except Exception as exc:
-                    logger.debug("Redis candle push error: %s", exc)
+                publish.append(redis_candle)
 
                 candle_rows.append({
                     "token":     completed["token"],
@@ -249,6 +281,7 @@ class TickWriter:
                     stmt = stmt.on_conflict_do_update(
                         constraint="uq_ohlc_token_interval_ts",
                         set_={
+                            "open":   stmt.excluded.open,
                             "high":   stmt.excluded.high,
                             "low":    stmt.excluded.low,
                             "close":  stmt.excluded.close,
@@ -258,6 +291,7 @@ class TickWriter:
                     )
                     await db.execute(stmt)
 
+                self.commit_uncertain = True
                 await db.commit()
                 logger.debug(
                     "Flushed %d ticks, %d candles to DB",
@@ -266,14 +300,34 @@ class TickWriter:
             except Exception as exc:
                 await db.rollback()
                 logger.error("DB flush error: %s", exc, exc_info=True)
+                raise
+        self.commit_uncertain = False
+        self._candle_builder = builder
+        for candle in publish:
+            try:
+                await redis_cache.push_candle(candle["token"], "ONE_MINUTE", candle)
+            except Exception:
+                self.cache_errors += 1
+                logger.exception("Committed candle missing from cache")
 
     async def _flush(self):
         """Final flush on shutdown."""
-        remaining = []
+        await self._persist_pending()
         while not self._queue.empty():
-            remaining.append(self._queue.get_nowait())
-        if remaining:
-            await self._flush_buffer(remaining)
+            while not self._queue.empty() and len(self._pending) < BATCH_SIZE:
+                self._pending.append(self._queue.get_nowait())
+            await self._persist_pending()
+
+    def diagnostics(self):
+        return {
+            "running": bool(self._task and not self._task.done()),
+            "pending": len(self._pending) + self._queue.qsize(),
+            "failures": self.failures,
+            "dropped": self.dropped,
+            "cache_errors": self.cache_errors,
+            "rejected": self._candle_builder.rejected,
+            "commit_uncertain": self.commit_uncertain,
+        }
 
     def register_symbol(self, token: str, symbol: str):
         """Register token→symbol mapping so ticks carry symbol name."""

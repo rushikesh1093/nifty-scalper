@@ -339,7 +339,7 @@ def test_archive_parses_symbols_and_keeps_only_session_minutes(tmp_path):
     agg.add("1", "NIFTY03NOV2622050CE", "NFO", t + timedelta(hours=7), 999.0, 1, 2, 1, 1)   # 16:30
     agg.add("99926000", "NIFTY", "NSE", t, 22040.0, None, None, None, None)
     [row] = agg.opt.values()
-    assert row["minute"] == "2026-10-27T09:30" and row["ltp"] == 101.0
+    assert row["minute"] == "2026-10-27T09:30" and row["ltp"] == 100.0  # same packet as both sides
     assert (row["bid"], row["ask"]) == (99.8, 100.2)              # a zero quote does not erase it
     assert row["oi"] == 5000 and row["volume_cum"] == 1500
     con = sqlite3.connect(tmp_path / "a.db")

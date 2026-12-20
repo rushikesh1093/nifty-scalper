@@ -106,6 +106,9 @@ def test_send_subscribe_noop_when_not_open():
     f._ws = _StateWS(State.OPEN)
     asyncio.run(f.send_subscribe("NFO", ["456"]))
     assert len(f._ws.sent) == 1
+    assert f.sent_nfo() == ["456"]
+    asyncio.run(f.send_unsubscribe("NFO", ["456"]))
+    assert f.sent_nfo() == []
 
 
 @pytest.mark.parametrize("ws, connected", [

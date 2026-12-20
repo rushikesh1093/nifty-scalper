@@ -50,7 +50,18 @@ def tick_age_seconds(tick: Optional[dict], now: datetime) -> Optional[float]:
         return None
     if t.tzinfo is None:
         t = t.replace(tzinfo=timezone.utc)
-    return max(0.0, (now - t).total_seconds())
+    age = (now - t).total_seconds()
+    if age < 0:
+        return None
+    if tick.get("exchange_ts"):
+        try:
+            exchange = float(tick["exchange_ts"]) / 1000
+        except (ValueError, TypeError, OverflowError):
+            return None
+        if not math.isfinite(exchange) or not 0 < exchange <= now.timestamp():
+            return None
+        age = max(age, now.timestamp() - exchange)
+    return age
 
 
 def rr_ok(sl_pct: float, target_pct: float, min_rr: float) -> tuple[bool, Optional[float]]:
@@ -70,6 +81,17 @@ def ceil_tick(x: float) -> float:
     return round(math.ceil(round(x / TICK, 6)) * TICK, 2)
 
 
+def quote_record(tick, age, qty, side):
+    """Evidence only. Never suppress a protective exit for unknown depth."""
+    tick = tick or {}
+    depth = tick.get(f"best_{side}_qty")
+    return {**{key: tick.get(key) for key in (
+                "ts", "exchange_ts", "ltp", "best_bid", "best_ask",
+                "best_bid_qty", "best_ask_qty")},
+            "age_s": age, "quantity": qty,
+            "depth": "unknown" if not depth else "thin" if depth < qty else "covered"}
+
+
 def quote_valid(bid, ask, age_s: Optional[float], params) -> bool:
     """Fresh (age <= stale_tick_seconds), uncrossed (ask >= bid, both > 0) and
     no wider than quote_max_spread_pct of mid."""
@@ -80,7 +102,7 @@ def quote_valid(bid, ask, age_s: Optional[float], params) -> bool:
         return False
     if bid <= 0 or ask <= 0 or ask < bid:
         return False
-    if age_s is None or age_s > params.stale_tick_seconds:
+    if age_s is None or not math.isfinite(age_s) or not 0 <= age_s <= params.stale_tick_seconds:
         return False
     mid = (bid + ask) / 2
     return (ask - bid) / mid * 100 <= params.quote_max_spread_pct + 1e-9
@@ -90,7 +112,8 @@ def entry_fill(ltp: float, bid, ask, age_s: Optional[float], params) -> tuple[fl
     """(price, entry_fill_source)."""
     if quote_valid(bid, ask, age_s, params):
         return ceil_tick(float(ask) * (1 + params.quote_slippage_pct / 100)), "ASK"
-    return round(ltp * (1 + (params.slippage_pct or 0) / 100), 2), "LTP_FALLBACK"
+    price = ltp * (1 + (params.slippage_pct or 0) / 100)
+    return (ceil_tick(price) if params.forward_trio else round(price, 2)), "LTP_FALLBACK"
 
 
 def exit_fill(trigger_price: float, ltp: Optional[float], bid, ask, age_s: Optional[float],
@@ -118,6 +141,10 @@ def exit_fill(trigger_price: float, ltp: Optional[float], bid, ask, age_s: Optio
 
     if reason.startswith("SL") and ltp is not None and float(ltp) < price:
         price, source = round(float(ltp), 2), "LTP_GAP"
+    if params.forward_trio:
+        if reason.startswith("SL") and price > trigger_price:
+            price, source = trigger_price, "STOP_CAP"
+        price = floor_tick(price)
     return price, source
 
 

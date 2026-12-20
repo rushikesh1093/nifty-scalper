@@ -62,10 +62,25 @@ def _history_end(now: datetime) -> datetime:
     return min(minute, datetime.combine(minute.date(), SESSION_CLOSE, IST) - timedelta(minutes=1))
 
 
+def _valid_bar(c):
+    try:
+        o, h, low, close = (float(c[k]) for k in ("open", "high", "low", "close"))
+        vol = float(c.get("volume") or 0)
+        return (all(map(math.isfinite, (o, h, low, close, vol)))
+                and 0 < low <= min(o, close) <= max(o, close) <= h and vol >= 0)
+    except (ValueError, TypeError, OverflowError, KeyError):
+        return False
+
+
 def _closed_session_rows(candles: list[dict]) -> list[dict]:
     now = datetime.now(IST).replace(second=0, microsecond=0)
-    return [c for c in candles if (t := try_normalize_candle_timestamp(c.get("timestamp")))
-            is not None and t.weekday() < 5 and SESSION_OPEN <= t.time() < SESSION_CLOSE and t < now]
+    rows = {}
+    for c in candles:
+        t = try_normalize_candle_timestamp(c.get("timestamp"))
+        if (t is not None and t.weekday() < 5 and not t.second and not t.microsecond
+                and SESSION_OPEN <= t.time() < SESSION_CLOSE and t < now and _valid_bar(c)):
+            rows[t] = c
+    return [rows[t] for t in sorted(rows)]
 
 
 async def fill_ohlc_gaps(candles: list[dict], exchange: str) -> int:
@@ -78,7 +93,8 @@ async def fill_ohlc_gaps(candles: list[dict], exchange: str) -> int:
     rows = []
     for c in candles:
         t = _ts(c.get("timestamp"))
-        if t is None:
+        if (t is None or t.second or t.microsecond or t.weekday() >= 5
+                or not SESSION_OPEN <= t.time() < SESSION_CLOSE or not _valid_bar(c)):
             continue
         rows.append({"token": c["token"], "symbol": c["symbol"], "exchange": exchange,
                      "interval": c.get("interval", "ONE_MINUTE"),
@@ -104,6 +120,11 @@ async def fill_ohlc_gaps(candles: list[dict], exchange: str) -> int:
 
 
 class MarketManager:
+    def __init__(self):
+        self._published = {}
+        self.cache_rejections = 0
+        self.cache_failures = 0
+
 
     async def _refresh_instruments(self, db: AsyncSession) -> None:
         try:
@@ -233,6 +254,16 @@ class MarketManager:
 
     async def _on_tick(self, tick: TickData):
         """Central tick dispatcher — runs for every WebSocket tick."""
+        # Feed dispatch awaits each handler. Keep out-of-order packets in the
+        # raw audit stream without letting them replace newer prices in Redis.
+        previous, exchanged = self._published.get(tick.token, (tick.received_at, 0))
+        if (not math.isfinite(tick.ltp) or tick.ltp <= 0
+                or tick.received_at < previous
+                or (tick.exchange_ts and (tick.exchange_ts < exchanged
+                    or tick.exchange_ts > tick.received_at.timestamp() * 1000))):
+            self.cache_rejections += 1
+            await tick_writer.push(tick)
+            return
         tick_dict = {
             "token":        tick.token,
             "exchange":     tick.exchange,
@@ -253,11 +284,12 @@ class MarketManager:
 
         try:
             # Cache LTP and full tick
-            await redis_cache.set_ltp(tick.token, tick.ltp)
-            await redis_cache.set_tick(tick.token, tick_dict)
+            await redis_cache.set_snapshot(tick.token, tick_dict)
+            self._published[tick.token] = (tick.received_at, tick.exchange_ts or exchanged)
             # Pub/sub for WebSocket broadcast to frontend
             await redis_cache.publish_tick(tick.token, tick_dict)
         except Exception as exc:
+            self.cache_failures += 1
             logger.warning("Redis write failed for tick token=%s: %s", tick.token, exc)
             # Continue to DB queue even if Redis is temporarily unavailable
 

@@ -78,6 +78,7 @@ class StrategyRunner:
         self._seen_day: Optional[date] = None
         self._strategy_gate_last: dict[tuple, Optional[str]] = {}
         self._cache_warned_at: float = float("-inf")
+        self._restore_pending = False
         self._readiness: dict = {}    # underlying → session_readiness.Readiness (last check)
 
     async def start(self):
@@ -290,6 +291,7 @@ class StrategyRunner:
         from app.db.models.paper_trade import PaperPosition
         from app.services.market_data.timestamps import IST
 
+        self._restore_pending = True
         day = trading_day()
         start = datetime.combine(day, dtime(0, 0), IST).astimezone(timezone.utc)
         try:
@@ -314,6 +316,7 @@ class StrategyRunner:
                     logger.info("[%s] %s restored %d trade(s) from today (%d open)",
                                 underlying, strat.name, len(mine),
                                 sum(1 for r in mine if r.is_open))
+        self._restore_pending = False
 
     # ── Main candle loop ──────────────────────────────────────────────────────
 
@@ -512,13 +515,22 @@ class StrategyRunner:
                 continue
             try:
                 values = [float(c[k]) for k in ("open", "high", "low", "close")]
-                if not all(map(__import__("math").isfinite, values)) or values[2] > values[1]:
+                volume = float(c.get("volume") or 0)
+                o, h, low, close = values
+                if (not all(map(__import__("math").isfinite, [*values, volume]))
+                        or not 0 < low <= min(o, close) <= max(o, close) <= h or volume < 0):
                     raise ValueError
             except (KeyError, TypeError, ValueError):
                 rejected["invalid_ohlc"] += 1
                 continue
+            if candle_dt.second or candle_dt.microsecond or candle_dt.weekday() >= 5:
+                rejected["invalid_minute"] += 1
+                continue
             if dtime(9, 15) <= candle_dt.time().replace(tzinfo=None) < dtime(15, 30):
                 history.append((candle_dt, c))
+            if candle_dt.time().replace(tzinfo=None) >= dtime(15, 30):
+                rejected["after_session_close"] += 1
+                continue
             if candle_dt.date() != today:
                 rejected["wrong_session_date"] += 1
                 continue
@@ -530,8 +542,9 @@ class StrategyRunner:
             # UTC/offset timestamps out of order.
             normalized_candles.append((candle_dt, c))
 
-        candles = [c for _, c in sorted(normalized_candles, key=lambda item: item[0])]
-        history = [c for _, c in sorted(history, key=lambda item: item[0])]
+        # The last version of a minute supersedes its seed, never count it twice.
+        candles = [c for _, c in sorted(dict(normalized_candles).items())]
+        history = [c for _, c in sorted(dict(history).items())]
 
         today_str = str(today)
         logger.info(
@@ -548,7 +561,8 @@ class StrategyRunner:
         enabled = [s for s in self._strategies.get(underlying, [])
                    if flags.get(s.name, s.name not in EXPERIMENTS)]
         need = min((_readiness(s) for s in enabled), default=MIN_TODAY_CANDLES)
-        if not exits_only and len(candles) < need:
+        insufficient = not exits_only and len(candles) < need
+        if insufficient:
             # Not enough today-only candles yet — market just opened or no data.
             # Do NOT fall back to multi-day candles: that would corrupt ORB high/low
             # (computed from today's first 15 candles) and the intraday VWAP reset.
@@ -561,7 +575,9 @@ class StrategyRunner:
                 f"Only {len(candles)} today-candles (need {need})",
                 candles=len(candles), required=need,
             )
-            return True
+            if not self._restore_pending and not any(
+                    getattr(s, "open_positions", 0) for s in self._strategies.get(underlying, [])):
+                return True
 
         # Compute indicators once, share with all strategies
         indicators = compute_all(candles)
@@ -616,7 +632,20 @@ class StrategyRunner:
                 underlying, self._strategies.get(underlying, []), candles, history, indicators)
         except Exception as exc:
             logger.error("[%s] candle-close exits failed: %s", underlying, exc, exc_info=True)
-        if exits_only:
+        if exits_only or insufficient:
+            return True
+
+        if self._restore_pending:
+            await self._restore_strategy_state()
+            if self._restore_pending:
+                self._queue_cycle_gate(tally, underlying, candle_ts, ReasonCode.DATA_GAP,
+                                       "Entry paused until daily positions restored")
+                return True
+        from app.services.trading import entry_clock, fills
+        minute = max(t for t, _ in normalized_candles)
+        if params().forward_trio and not entry_clock.current(minute, self._ist_now()):
+            self._queue_cycle_gate(tally, underlying, candle_ts, ReasonCode.FEED_UNAVAILABLE,
+                                   "Latest closed minute unavailable; delayed entry suppressed")
             return True
 
         # ── Gate 1: ATR filter — skip if market is too choppy / dead ─────────
@@ -633,7 +662,16 @@ class StrategyRunner:
             return True
 
         # ── Gate 2: VIX filter ──────────────────────────────────────────────���─
-        vix_ltp = await market().get_ltp(VIX_TOKEN)
+        if params().forward_trio:
+            vix = await market().get_tick(VIX_TOKEN)
+            age = fills.tick_age_seconds(vix, ctx().clock.now_utc())
+            if vix and (age is None or age > params().stale_tick_seconds):
+                self._queue_cycle_gate(tally, underlying, candle_ts, ReasonCode.FEED_UNAVAILABLE,
+                                       "VIX quote timestamp invalid or stale")
+                return True
+            vix_ltp = vix.get("ltp") if vix else None
+        else:
+            vix_ltp = await market().get_ltp(VIX_TOKEN)
         if vix_ltp is not None:
             if vix_ltp > VIX_MAX:
                 logger.info(
@@ -754,13 +792,31 @@ class StrategyRunner:
                     f"post-signal cooldown",
                 )
                 continue
+            if (strat.name == "AFTERNOON_CONTINUATION" and params().forward_trio
+                    and strat.start <= self._ist_now().time() <= strat.end):
+                from datetime import timedelta
+                start = minute.replace(hour=9, minute=15)
+                seen = {t for t, _ in normalized_candles}
+                missing = next((start + timedelta(minutes=i) for i in range(
+                    int((minute - start).total_seconds() // 60) + 1)
+                    if start + timedelta(minutes=i) not in seen), None)
+                if missing:
+                    self._queue(tally, (underlying, strat.name, missing.isoformat()),
+                                stage=Stage.STRATEGY_GATE, code=ReasonCode.DATA_GAP,
+                                underlying=underlying, strategy_name=strat.name,
+                                reason=f"First missing session minute {missing:%H:%M} IST",
+                                context={"first_missing": missing.isoformat()})
             self._queue_strategy_gate(tally, underlying, strat.name, None)   # evaluated
             tally.strategies_evaluated += 1
             try:
                 strat.history = history
                 if hasattr(strat, "futures_candles"):
                     strat.futures_candles = await self._futures_candles(underlying)
-                await strat.on_candle(candles, indicators)
+                token = entry_clock.source_minute.set(minute)
+                try:
+                    await strat.on_candle(candles, indicators)
+                finally:
+                    entry_clock.source_minute.reset(token)
             except Exception as e:
                 logger.error("[%s] Strategy error: %s", strat.name, e, exc_info=True)
         return True

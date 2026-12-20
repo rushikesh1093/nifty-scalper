@@ -269,6 +269,7 @@ class MarketFeed:
 
     def __init__(self):
         self._ws:               Optional[Any] = None   # websockets ClientConnection
+        self._sent_nfo: set[str] = set()
         self._subscriptions:    dict[int, list[str]] = {}  # exchange_code → [token,...]
         self._mode:             int = 3   # SNAP_QUOTE by default
         self._async_handlers:   list[Callable] = []
@@ -314,6 +315,10 @@ class MarketFeed:
     @property
     def is_connected(self) -> bool:
         return _ws_is_open(self._ws)
+
+    def sent_nfo(self):
+        """Sent on this socket. Only received quotes prove delivery."""
+        return sorted(self._sent_nfo) if self.is_connected else []
 
     @property
     def subscription_count(self) -> int:
@@ -448,6 +453,7 @@ class MarketFeed:
     # ── Subscription ──────────────────────────────────────────────────────────
 
     async def _send_subscriptions(self):
+        self._sent_nfo.clear()
         if not self._subscriptions or not self._ws:
             return
 
@@ -488,6 +494,7 @@ class MarketFeed:
                 },
             }
             await self._ws.send(json.dumps(msg))
+            self._sent_nfo.update(grouped.get(NSE_FO, []))
             logger.debug("Subscribed chunk of %d tokens", len(chunk))
             await asyncio.sleep(0.05)
 
@@ -505,6 +512,8 @@ class MarketFeed:
             },
         }
         await self._ws.send(json.dumps(msg))
+        if code == NSE_FO:
+            self._sent_nfo.update(tokens)
 
     async def send_unsubscribe(self, exchange: str, tokens: list[str]):
         self.unsubscribe(exchange, tokens)
@@ -520,6 +529,8 @@ class MarketFeed:
             },
         }
         await self._ws.send(json.dumps(msg))
+        if code == NSE_FO:
+            self._sent_nfo.difference_update(tokens)
 
     # ── Message handling ──────────────────────────────────────────────────────
 

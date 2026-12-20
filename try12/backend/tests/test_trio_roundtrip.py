@@ -86,8 +86,16 @@ def afternoon(rc, extra):
     [
         (MOM, "2026-10-14T13:00"),
         (EMA, "2026-10-16T10:00"),
+        (MOM, "late:2026-10-14T13:00"),
+        (EMA, "late:2026-10-16T10:00"),
         (PM, None),
         (PM, "retry"),
+        (PM, "late-pm"),
+        (MOM, "wait"),
+        (MOM, "halt"),
+        (MOM, "malformed"),
+        (MOM, "stale-vix"),
+        (PM, "gap"),
         (MOM, "fallback"),
     ],
 )
@@ -141,8 +149,45 @@ def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, book, name, stamp):
                 volume=200000,
                 age_s=2,
             )
+    elif stamp == "gap":
+        afternoon(rc, False)
+        bars = feed.kv["ohlc:26000:ONE_MINUTE"]
+        bars[:] = [b for b in bars if not b["timestamp"].startswith("2026-09-07T09:20")]
+    elif stamp in ("malformed", "stale-vix"):
+        load_market(rc, "2026-10-14T13:00")
+        if stamp == "malformed":
+            bar = feed.kv["ohlc:26000:ONE_MINUTE"][-1]
+            bar["open"] = bar["high"] + 1
+        else:
+            feed.put_tick("26017", 15, age_s=90)
+    elif stamp in ("wait", "halt"):
+        load_market(rc, "2026-10-14T13:00")
+        original = pe.risk_gate.enter
+
+        async def wait_for_lock(*args, **kwargs):
+            if stamp == "halt":
+                async def halted():
+                    return True, "test halt during selection"
+                from app.services.trading.mode_manager import mode_manager
+                monkeypatch.setattr(mode_manager, "kill_switch_state", halted)
+            else:
+                rc.clock.advance(seconds=65)
+            return await original(*args, **kwargs)
+
+        monkeypatch.setattr(pe.risk_gate, "enter", wait_for_lock)
+    elif stamp == "late-pm":
+        afternoon(rc, False)
+        rc.clock.advance(seconds=2400)
+        for key, quote in feed.kv.items():
+            if key.startswith("tick:"):
+                quote["ts"] = rc.clock.now_utc().isoformat()
     elif stamp and not extra:
-        load_market(rc, stamp)
+        load_market(rc, stamp.removeprefix("late:"))
+        if stamp.startswith("late:"):
+            rc.clock.advance(seconds=2400)
+            for key, quote in feed.kv.items():
+                if key.startswith("tick:"):
+                    quote["ts"] = rc.clock.now_utc().isoformat()
     else:
         afternoon(rc, extra)
     if trial:
@@ -155,6 +200,20 @@ def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, book, name, stamp):
             for d in run(_rows(rc, NoTradeDecision))
             if d.code != "STRATEGY_USER_DISABLED"
         ]
+        if stamp in ("gap", "malformed", "stale-vix"):
+            assert not signals and not run(_rows(rc, PaperPosition))
+            clue = {"gap": "09:20", "malformed": "delayed entry", "stale-vix": "VIX quote"}[stamp]
+            assert any(clue in reason for _, reason in blocked), blocked
+            return
+        if stamp in ("wait", "halt"):
+            assert not run(_rows(rc, PaperPosition))
+            expected = "KILL_SWITCH" if stamp == "halt" else "QUOTE_STALE"
+            assert len(signals) == 1 and any(code == expected for code, _ in blocked)
+            return
+        if stamp and stamp.startswith("late"):
+            assert not signals and not run(_rows(rc, PaperPosition))
+            assert any("delayed entry" in reason for _, reason in blocked)
+            return
         assert len(signals) == 1 and signals[0].strategy_name == name, blocked
         positions = run(_rows(rc, PaperPosition))
         if (extra and not trial) or (fallback and book != "shadow"):
@@ -173,7 +232,7 @@ def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, book, name, stamp):
         if fallback:
             assert pos.strike == atm - 100 and pos.option_type == "PE"
         assert (
-            pos.signal_id == signals[0].id and pos.token == signals[0].suggested_token
+            signals[0].trade_id == pos.id and pos.signal_id == signals[0].id and pos.token == signals[0].suggested_token
         )
         assert pos.entry_fill_source == "ASK" and pos.is_open and pos.lots == 1
         assert pos.trade_amount_used <= 32000
@@ -185,6 +244,8 @@ def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, book, name, stamp):
         run(engine.monitor_once())
         (closed,) = run(_rows(rc, PaperPosition))
         assert not closed.is_open and closed.exit_fill_source == "BID"
+        assert closed.sizing_detail["entry_quote"]["best_ask"] <= pos.actual_entry
+        assert closed.sizing_detail["exit_quote"]["best_bid"] >= closed.actual_exit
         assert closed.brokerage == 40 and closed.statutory_charges > 0
         assert closed.net_pnl == round(
             closed.gross_pnl - 40 - closed.statutory_charges, 2

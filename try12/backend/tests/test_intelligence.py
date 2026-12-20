@@ -206,6 +206,7 @@ def test_full_day_and_http(root):
         books = {k: ledger(now, k == "Shadow") for k in c.BOOKS}
         data = c.build(root, parts(now), books, cap(now), start, now)
     assert data["alerts"] == []
+    assert "coverage" in data and "writer" in data
     assert data["reports"][0]["eligible"]
     assert data["validation"]["days"] == 1
     assert data["matched"][0]["Original"] == "SIZED_TO_ZERO"
@@ -224,7 +225,9 @@ def test_full_day_and_http(root):
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=c.app), base_url="http://test"
         ) as client:
-            assert "Trading Intelligence Centre" in (await client.get("/")).text
+            html = (await client.get("/")).text
+            assert "Trading Intelligence Centre" in html
+            assert "System audit" in html and "Account reconciliation" in html
             assert (await client.get("/status")).json()["validation"]["days"] == 1
             assert (await client.get("/report/2026-12-21")).json()["books"]["Shadow"][
                 "metrics"

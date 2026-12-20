@@ -79,13 +79,17 @@ def ist(dt):
 @pytest.mark.parametrize(
     "day", ["2026-12-16-ticks", "2026-12-16", "2026-10-14", "2026-10-16"]
 )
-@pytest.mark.parametrize("book", ["current", "trial"])
+@pytest.mark.parametrize("book", ["current", "trial", "shadow"])
 def test_session(runtime_ctx, sqlite_db, monkeypatch, day, book):
     variant = day
     tick_mode = day.endswith("-ticks")
     day = day[:10]
-    trial = book == "trial"
+    trial = book != "current"
     engine = TrialEngine() if trial else pe.PaperEngine()
+    if book == "shadow":
+        from scripts.momentum_shadow import ShadowEngine, ShadowSelector
+        engine = ShadowEngine()
+        monkeypatch.setattr(pe, "option_selector", ShadowSelector())
     monkeypatch.setattr(pe, "paper_engine", engine)
     monkeypatch.setattr(sr, "paper_engine", engine)
     monkeypatch.setattr(SignalBus, "_handlers", [])
@@ -256,6 +260,7 @@ def test_session(runtime_ctx, sqlite_db, monkeypatch, day, book):
                 for t in trades
             ],
         }
+        OUT.mkdir(exist_ok=True)
         (OUT / f"session-{variant}-{book}.json").write_text(
             json.dumps(report, indent=2, default=str)
         )
@@ -269,7 +274,7 @@ def test_session(runtime_ctx, sqlite_db, monkeypatch, day, book):
                 and t.lots == 1
             )
             assert any(
-                s.id == t.signal_id and s.suggested_token == t.token for s in signals
+                s.trade_id == t.id and s.id == t.signal_id and s.suggested_token == t.token for s in signals
             )
             assert t.net_pnl == round(
                 t.gross_pnl - t.brokerage - t.statutory_charges, 2

@@ -122,7 +122,10 @@ class Market(RedisMarketData):
         self.local.pop(key, None)
 
     async def set(self, key, value, ttl=60):
-        self.local[key] = value, time.monotonic() + ttl
+        now = time.monotonic()
+        if len(self.local) >= 256:
+            self.local = {k: v for k, v in self.local.items() if v[1] > now}
+        self.local[key] = value, now + ttl
 
     async def delete(self, key):
         self.local.pop(key, None)

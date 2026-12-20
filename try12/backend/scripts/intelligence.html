@@ -29,7 +29,7 @@ footer{padding:8px 0 32px;color:var(--muted);font-size:13px}select{padding:7px;b
 <footer><span>Read only &nbsp; / &nbsp; No orders or account edits</span><a download="intelligence.json" href="/status">Download snapshot</a><a href="http://127.0.0.1:8020/">Paper monitor</a><a href="http://127.0.0.1:8022/">Shadow</a></footer></main>
 <script>
 const $=id=>document.getElementById(id),books=['Original','Improved','Shadow'],tones=['#a6bbff','#64e1c3','#efbb80'];
-const tabs=['Overview','Missed trades','Quotes','Entries','Exits','Health','Daily reports','Walk-forward'];
+const tabs=['Overview','Missed trades','Quotes','Entries','Exits','Health','Daily reports','Walk-forward','System audit'];
 let active=0,d,account='All accounts';
 const rs=n=>n==null?'—':n.toLocaleString('en-IN',{style:'currency',currency:'INR'}),pct=n=>n==null?'—':n+'%',stamp=t=>t?new Date(t).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',hour12:false}):'—';
 function node(parent,tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;parent.append(n);return n}
@@ -70,12 +70,36 @@ function render(){
  table('Weekday checks','Scheduled in IST. Missing checks are never backfilled as healthy.',['Time','Check','Observed','Outcome'],d.schedule.map(r=>[r.slot,r.task,stamp(r.check?.at),r.check?(r.check.alerts.join(' / ')||'Clear'):'Unobserved']));break;
  case 6:table('Today','Current session in IST. A report is saved at 15:35 on weekdays.',['Account','Signals','Entries','Open','Net','Drawdown'],Object.entries(d.today).map(([k,b])=>[k,b.signals,b.metrics.entries,b.metrics.open,rs(b.metrics.net),rs(b.metrics.drawdown)]));
  table('Report archive','Open a report to inspect positions, fees, rejected signals and reconciliation checks.',['Day','Validation','Report'],[...d.reports].reverse().map(r=>[r.day,r.eligible?'Included':'Excluded',link('Open JSON','/report/'+r.day)]),'No weekday reports saved yet.');break;
+ case 8:{
+ const w=d.writer,c=d.coverage;
+ table('Market data integrity','Counters cover this backend process. A sent subscription still needs a fresh quote.',
+ ['Check','Observed','Interpretation'],[
+ ['Writer',w?(w.running?'Running':'Stopped'):'Unknown',w?.commit_uncertain?'Reconcile last transaction':'Database persistence'],
+ ['Pending ticks',w?.pending,'Queue and in-flight batch'],
+ ['Quote rejects / failures',w?[w.quote_rejections??0,w.quote_failures??0].join(' / '):null,'Invalid or late packets / Redis errors'],
+ ['Dropped / rejected',w?[w.dropped,w.rejected].join(' / '):null,'Queue overflow / invalid or late ticks'],
+ ['Write failures / cache gaps',w?[w.failures,w.cache_errors].join(' / '):null,'Inspect logs and compare stored minutes'],
+ ['Expected / sent / fresh',c?[c.expected,c.sent,c.fresh].join(' / '):null,d.live?'Current strike window':'Outside session'],
+ ['Missing subscription sends',c?(c.missing.join(', ')||'None'):null,'Token IDs'],
+ ['Sent without usable quote',c?(c.unpriced.join(', ')||'None'):null,'Token IDs']]);
+ table('Account reconciliation','Improved and Shadow depend on primary controls. Each ledger has its own positions.',
+ ['Account','Capital','Signals','Entries','Last cycle','Checks'],books.map(k=>{
+ const b=d.books[k];return [k,rs(b?.profile.capital),b?.signals,b?.metrics.entries,stamp(b?.cycle),
+ b?(b.guards.join(' · ')||'Clear'):'Unavailable']}));
+ table('Execution evidence','Depth compares displayed quantity with the simulated order. It does not confirm a broker fill.',
+ ['Account','Option','Signal minute','Entry age (s)','Ask depth','Exit age (s)','Bid depth'],
+ books.flatMap(k=>(d.books[k]?.trades||[]).map(t=>{
+ const s=t.sizing||{},buy=s.entry_quote,sell=s.exit_quote;
+ return [k,t.symbol,stamp(s.source_minute),buy?.age_s?.toFixed(2),buy?.depth,sell?.age_s?.toFixed(2),sell?.depth]})));
+ table('Decision log','Today in IST. Counts represent evaluations, not missed profits.',
+ ['Account','Stage','Reason','Count'],books.flatMap(k=>(d.books[k]?.gates||[]).map(g=>[k,g.stage,g.code,g.count])));
+ break}
  case 7:table('Walk-forward validation · '+v.days+' eligible days','Select the account with the highest net over 20 eligible days, then measure the next five against Original. Ties follow account order. No account changes.',['Training start','Training end','Pick','Test start','Test end','Net','Original','Difference'],v.folds.map(r=>[r.train_from,r.train_to,r.pick,r.start,r.end,rs(r.net),rs(r.original),rs(r.delta)]),'Waiting for '+Math.max(0,v.needed-v.days)+' more eligible days.');
  panel('Eligibility','All accounts must evaluate strategies and finish flat. The day needs all scheduled observations, a clear reconciliation and at least 350 minutes with valid option samples. Skipped days are excluded.');break;
  }}
 async function refresh(){
  try{const r=await fetch('/status',{cache:'no-store',signal:AbortSignal.timeout(6000)});const next=await r.json();
- if(!next.books||!(Date.now()-Date.parse(next.updated)<100000))throw Error(next.alerts?.join(' / ')||'No fresh data');
+ if(!next.books||!(Math.abs(Date.now()-Date.parse(next.updated))<100000))throw Error(next.alerts?.join(' / ')||'No fresh data');
  d=next;$('mode').textContent=d.live?'Session window':'Outside session';$('stamp').textContent='Updated '+stamp(d.updated)+' IST · Refreshes every 30 seconds';$('warning').textContent=d.alerts.join('\n');const scroll=[...document.querySelectorAll('.scroll')].map(n=>[n.scrollLeft,n.scrollTop]);render();document.querySelectorAll('.scroll').forEach((n,i)=>n.scroll(...(scroll[i]||[0,0])));
  }catch(e){$('mode').textContent='Unavailable';$('warning').textContent='Latest snapshot unavailable. '+e.message;d=null;render()}}
 refresh();setInterval(refresh,30000);

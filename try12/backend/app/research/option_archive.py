@@ -8,8 +8,7 @@ Why: Postgres keeps ticks for TICK_RETENTION_DAYS (30), then the retention job
 moves them to gzip files. Nothing turned them into a research-ready history, so
 real option evidence could never grow beyond a month. This builds one SQLite
 file that only grows, one row per contract per in-session minute (09:15-15:29
-IST): the minute's last LTP, last valid-looking bid and ask (both > 0, as
-recorded: crossed quotes are kept and rejected later by the replay), last OI,
+IST): the minute's last coherent price snapshot, last OI,
 and the day's cumulative volume. NIFTY and BANKNIFTY options, plus the spot
 indices' minute LTP.
 
@@ -96,10 +95,12 @@ class _Agg:
                                     "underlying": meta[0], "expiry": meta[1], "strike": meta[2],
                                     "opt": meta[3], "ltp": None, "bid": None, "ask": None,
                                     "oi": None, "volume_cum": None}
-        if ltp:
-            row["ltp"] = float(ltp)
-        if bid and ask and float(bid) > 0 and float(ask) > 0:
-            row["bid"], row["ask"] = float(bid), float(ask)
+        from app.research.quality import reason
+        prices = tuple(float(x or 0) for x in (ltp, bid, ask))
+        if not reason(minute, meta[1], *prices):
+            row["ltp"], row["bid"], row["ask"] = prices
+        elif row["bid"] is None:
+            row["ltp"] = prices[0] or None
         if oi and int(float(oi)) > 0:
             row["oi"] = int(float(oi))
         if volume not in (None, ""):

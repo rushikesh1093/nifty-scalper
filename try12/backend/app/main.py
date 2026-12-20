@@ -227,6 +227,8 @@ async def root():
 
 @app.get("/health")
 async def health():
+    from app.services.market_data.tick_writer import tick_writer
+    from app.services.market_data.market_manager import market_manager
     from app.services.market_data.feed import market_feed
     from app.services.broker.angel_client import _session
     try:
@@ -276,6 +278,10 @@ async def health():
         "feed_connected":  feed_up,
         "session_valid":   session_valid,
         "subscriptions":   subs,
+        "sent_nfo": market_feed.sent_nfo(),
+        "writer": {**tick_writer.diagnostics(),
+                   "quote_rejections": market_manager.cache_rejections,
+                   "quote_failures": market_manager.cache_failures},
         "disk_free_gb":    disk_free,
         "low_disk":        low_disk,
         "readiness":       readiness,

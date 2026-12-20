@@ -169,6 +169,7 @@ async def snapshot(db, label, since, now):
         )
         .order_by(s.signal_time)
     )
+    rows = rows.all()
     signals = []
     for sig, decision in rows:
         p, x = linked.get(sig.id, (None, None))
@@ -249,6 +250,13 @@ async def snapshot(db, label, since, now):
             guards.append(t["id"] + " above exposure limit")
         if t["signal"] not in ids:
             guards.append(t["id"] + " has no matching trio signal in this window")
+    if len({p.signal_id for p in ps if p.signal_id is not None}) < sum(
+            p.signal_id is not None for p in ps):
+        guards.append("Multiple positions linked to one signal")
+    for sig, _ in rows:
+        if sig.trade_id is not None and (
+                sig.id not in linked or linked[sig.id][0].id != sig.trade_id):
+            guards.append(f"{label}-S{sig.id} inconsistent position link")
     for s in signals:
         if s["status"] in ("SELECTED", "ENTERED") and not s["trade"]:
             guards.append(s["id"] + " missing position")

@@ -275,6 +275,9 @@ class LiveInstruments:
         from app.runtime.context import trading_day
 
         as_of = trading_day()
+        for old in list(self._cache):
+            if old[1] != as_of:
+                self._cache.pop(old, None)
         key = (underlying.upper(), as_of)
         hit = self._cache.get(key)
         if hit is not None:

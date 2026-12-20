@@ -424,13 +424,29 @@ class PaperEngine:
             iv_entry          = iv_entry,
         )
 
+        from app.services.trading import entry_clock
+
         async def _insert(db: AsyncSession) -> tuple[int, int]:
+            minute = entry_clock.source_minute.get()
+            if params().forward_trio and minute is not None:
+                selected_tick = getattr(selected, "source_tick", None)
+                age = _tick_age_seconds(selected_tick)
+                if (not entry_clock.current(minute, now_ist()) or age is None
+                        or age > params().stale_tick_seconds):
+                    raise entry_clock.ExpiredEntry("Bar or selected quote expired during selection")
+                pos.entry_time = now_utc()
+                pos.sizing_detail = {**(pos.sizing_detail or {}),
+                                     "source_minute": minute.isoformat(),
+                                     "entry_quote": fills.quote_record(selected_tick, age, qty, "ask")}
             sig_id = await self._save_signal(
                 signal, SignalStatus.SELECTED, selected=selected, sl=sl, tgt=tgt, rr=rr,
                 db=db, commit=False, selection=result)
             pos.signal_id = sig_id
             db.add(pos)
             await db.flush()
+            await db.execute(update(StrategySignal).where(
+                StrategySignal.id == sig_id, StrategySignal.run_id == ctx().run_id
+            ).values(trade_id=pos.id))
             return pos.id, sig_id
 
         try:
@@ -445,6 +461,10 @@ class PaperEngine:
                     direction_key=(signal.underlying,
                                    "CE" if signal.direction.value == "BUY" else "PE"),
                     insert=_insert)
+        except entry_clock.ExpiredEntry as exc:
+            await self._reject(signal, Stage.ENTRY, no_trade.ReasonCode.QUOTE_STALE,
+                               str(exc), selection=result)
+            return False
         except Exception as exc:
             # The transaction rolled back: no row exists and nothing is held.
             logger.error(
@@ -635,17 +655,18 @@ class PaperEngine:
         Order: fresh Redis LTP → stale Redis LTP → in-memory last known →
         Redis pos:{id}.last_ltp → entry price (logged at ERROR) → (None, True).
         """
-        ltp = None
         try:
-            ltp = await market().get_ltp(pos.token)
-        except Exception as exc:
-            logger.debug("get_ltp failed for pos %d: %s", pos.id, exc)
-        if ltp:
+            tick = await market().get_tick(pos.token)
+        except Exception:
+            tick = None
+        ltp = (tick or {}).get("ltp")
+        if not ltp:
             tick = None
             try:
-                tick = await market().get_tick(pos.token)
-            except Exception:
-                tick = None
+                ltp = await market().get_ltp(pos.token)
+            except Exception as exc:
+                logger.debug("get_ltp failed for pos %d: %s", pos.id, exc)
+        if ltp:
             age = _tick_age_seconds(tick)
             # An LTP without a verifiable timestamp is not fresh. Treat it as
             # stale so it cannot trigger target, trailing, partial, or timeout
@@ -719,12 +740,18 @@ class PaperEngine:
           4. TIMEOUT from params().max_hold_minutes.
         A stale price defers 2-4 and TARGET (R5.10, R14.3)."""
         p = params()
-        ltp = await market().get_ltp(pos.token)
         tick = None
         try:
             tick = await market().get_tick(pos.token)
         except Exception:
             tick = None
+        ltp = (tick or {}).get("ltp")
+        if not ltp:
+            try:
+                ltp = await market().get_ltp(pos.token)
+            except Exception:
+                logger.warning("Fallback LTP unavailable for %s", pos.token)
+            tick = None  # a bare price never inherits another snapshot's timestamp
         age = _tick_age_seconds(tick)
         # A price without a timestamp cannot be proven fresh. Treat it as stale
         # so targets, trailing, partials, and timeouts never act on an unknown-age quote.
@@ -772,12 +799,12 @@ class PaperEngine:
 
         # ── 1. exits ─────────────────────────────────────────────────────────
         if now_ist >= square_off:
-            await self._close_position(pos.id, ltp, "EOD" + sfx)
+            await self._close_position(pos.id, ltp, "EOD" + sfx, snapshot=tick)
             self._forget(pos.id)
             return
         if live_sl and ltp <= live_sl:
             # fills.exit_fill applies the gap-through rule (min(base, ltp))
-            await self._close_position(pos.id, live_sl, "SL" + sfx)
+            await self._close_position(pos.id, live_sl, "SL" + sfx, snapshot=tick)
             self._forget(pos.id)
             return
         if stale:
@@ -790,7 +817,7 @@ class PaperEngine:
             await self._check_plan(pos, plan, ltp, tick)
             return
         if pos.target and ltp >= pos.target:
-            await self._close_position(pos.id, pos.target, "TARGET")
+            await self._close_position(pos.id, pos.target, "TARGET", snapshot=tick)
             self._forget(pos.id)
             return
 
@@ -856,7 +883,7 @@ class PaperEngine:
                     "(limit %d), LTP=%.2f < %.2f",
                     pos.id, pos.strategy_name, hold_mins, hold_limit, ltp, floor,
                 )
-                await self._close_position(pos.id, ltp, "TIMEOUT")
+                await self._close_position(pos.id, ltp, "TIMEOUT", snapshot=tick)
                 self._forget(pos.id)
 
     # ── Exit plans (exit_plan.py) ─────────────────────────────────────────────
@@ -880,7 +907,7 @@ class PaperEngine:
         staleness (the caller's step 1): the premium-point TARGET, then the
         spot actions in exit_plan.tick_action order."""
         if plan.premium_target_pts and pos.target and ltp >= pos.target:
-            await self._close_position(pos.id, pos.target, xp.TARGET)
+            await self._close_position(pos.id, pos.target, xp.TARGET, snapshot=tick)
             self._forget(pos.id)
             return
         spot = await self._spot_price(pos.underlying)
@@ -901,7 +928,7 @@ class PaperEngine:
             # A spot target is a market sell when spot gets there, not a resting
             # limit at a premium: it fills at the bid like any other market exit.
             await self._close_position(pos.id, ltp, action,
-                                       fill_reason=xp.SPOT_TARGET_FILL if action == xp.TARGET else None)
+                                       snapshot=tick, fill_reason=xp.SPOT_TARGET_FILL if action == xp.TARGET else None)
             self._forget(pos.id)
             return
         if (params().forward_trio and pos.strategy_name == "MOMENTUM_BURST"
@@ -1162,10 +1189,10 @@ class PaperEngine:
     # ── Full close ────────────────────────────────────────────────────────────
 
     async def _close_position(self, pos_id: int, exit_price: float, reason: str,
-                              fill_reason: Optional[str] = None):
+                              fill_reason: Optional[str] = None, *, snapshot=None):
         """Final close. *exit_price* is the trigger (stop, target, or the price
-        the caller observed); the fill comes from fills.exit_fill with the tick
-        read here, so the observed LTP drives the gap-through rule and a
+        the caller observed); the fill uses the trigger snapshot when supplied
+        or one full tick read here, so the observed LTP drives the gap-through rule and a
         no-tick close is LAST_KNOWN. *fill_reason* (default *reason*) is the
         reason the fill table sees, when it differs from the recorded one."""
         p = params()
@@ -1182,13 +1209,13 @@ class PaperEngine:
             # and a stats rollback cannot expire the values read here.
             db.expunge(pos)
 
-            tick = None
-            observed = None
-            try:
-                observed = await market().get_ltp(pos.token)
-                tick = await market().get_tick(pos.token)
-            except Exception:
-                tick = None
+            tick = snapshot
+            if tick is None:
+                try:
+                    tick = await market().get_tick(pos.token)
+                except Exception:
+                    logger.warning("No execution snapshot for %s", pos.token)
+            observed = (tick or {}).get("ltp") or None
             bid, ask, age = _quote(tick)
             actual_exit, exit_source = fills.exit_fill(
                 exit_price, observed, bid, ask, age, fill_reason or reason, p)
@@ -1261,8 +1288,12 @@ class PaperEngine:
                 spot_exit           = spot_exit,
                 iv_exit             = iv_exit,
             )
+            if p.forward_trio:
+                close_values["sizing_detail"] = {
+                    **(pos.sizing_detail or {}),
+                    "exit_quote": fills.quote_record(tick, age, close_qty, "bid")}
             close_stmt = (update(PaperPosition)
-                          .where(PaperPosition.id == pos_id, PaperPosition.is_open == True)  # noqa: E712
+                          .where(PaperPosition.id == pos_id, PaperPosition.run_id == ctx().run_id, PaperPosition.is_open == True)  # noqa: E712
                           .values(**close_values))
             # Conditional on is_open so two concurrent closers (monitor loop,
             # EOD, kill switch) can never double-release capital.

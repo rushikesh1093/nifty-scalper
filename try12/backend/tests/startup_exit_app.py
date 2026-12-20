@@ -33,7 +33,7 @@ import sys  # noqa: E402
 from sqlalchemy import BigInteger  # noqa: E402
 from sqlalchemy.ext.compiler import compiles  # noqa: E402
 
-SCENARIOS = ("live_mode", "live_confirmed", "bad_params", "ok")
+SCENARIOS = ("live_mode", "live_confirmed", "bad_params", "one_lot", "ok")
 
 
 @compiles(BigInteger, "sqlite")
@@ -46,7 +46,10 @@ def _seed_overrides(scenario: str) -> dict:
     return {
         "live_mode": {"mode": TradingMode.LIVE},
         "live_confirmed": {"live_mode_confirmed": True},
-        "bad_params": {"max_lots_per_trade": 1},
+        # One lot disables partial exits automatically. A contradictory display
+        # amount is an actual configuration violation that must stop startup.
+        "bad_params": {"trade_amount": 999999.0},
+        "one_lot": {"max_lots_per_trade": 1},
         "ok": {"max_lots_per_trade": 2, "max_daily_loss": 500.0},
     }[scenario]
 
@@ -143,7 +146,7 @@ def main(argv=None) -> int:
     _patch_session_factory(Session)
     _stub_side_effects()
 
-    if a.scenario == "ok":
+    if a.scenario in ("ok", "one_lot"):
         return _serve_until_started(app.main.app)
     import uvicorn
     uvicorn.run(app.main.app, host="127.0.0.1", port=0, lifespan="on", log_level="info")
