@@ -124,7 +124,12 @@ class MarketManager:
         self._published = {}
         self.cache_rejections = 0
         self.cache_failures = 0
-
+        self.future_quotes = 0
+        self._watch_key = None
+        self._watch_updated = None
+        self._watch_tokens = set()
+        self._watch_expiry = {}
+        self._watch_task = None
 
     async def _refresh_instruments(self, db: AsyncSession) -> None:
         try:
@@ -228,6 +233,7 @@ class MarketManager:
 
         # 9. Start WebSocket feed
         await market_feed.start()
+        self._watch_task = asyncio.create_task(self._follow_spot())
 
         logger.info("=== MarketManager startup complete ===")
 
@@ -240,6 +246,10 @@ class MarketManager:
             logger.warning("Background option history seed failed: %s", exc)
 
     async def shutdown(self):
+        if self._watch_task:
+            self._watch_task.cancel()
+            await asyncio.gather(self._watch_task, return_exceptions=True)
+            self._watch_task = None
         task = getattr(self, "_option_seed_task", None)
         if task is not None and not task.done():
             task.cancel()
@@ -261,6 +271,8 @@ class MarketManager:
                 or tick.received_at < previous
                 or (tick.exchange_ts and (tick.exchange_ts < exchanged
                     or tick.exchange_ts > tick.received_at.timestamp() * 1000))):
+            if tick.exchange_ts and tick.exchange_ts > tick.received_at.timestamp() * 1000:
+                self.future_quotes += 1
             self.cache_rejections += 1
             await tick_writer.push(tick)
             return
@@ -299,24 +311,76 @@ class MarketManager:
 
     # ── Watchlist builder ─────────────────────────────────────────────────────
 
-    async def _build_watchlist(self) -> list[tuple[str, str]]:
+    async def _follow_spot(self):
+        """Track the recorder's strike range without blocking websocket reads."""
+        while True:
+            try:
+                now = datetime.now(IST)
+                if (now.weekday() < 5 and now.hour >= 9 and now.time() < SESSION_CLOSE
+                        and market_feed.is_connected):
+                    await self._refresh_watchlist(now)
+            except Exception:
+                logger.exception("Watchlist refresh failed; retrying on the next pass")
+            await asyncio.sleep(10)
+
+    async def _refresh_watchlist(self, now):
+        spots = {}
+        for name, token, step in (("NIFTY", settings.NIFTY_TOKEN, 50),
+                                  ("BANKNIFTY", settings.BANKNIFTY_TOKEN, 100)):
+            raw = await redis_cache.get_ltp(token)
+            if not raw:
+                bars = await redis_cache.get_candles(token, "ONE_MINUTE", 1)
+                raw = bars[-1].get("close") if bars else None
+            price = float(raw or 0)
+            if math.isfinite(price) and price > 0:
+                spots[name] = round(price / step) * step
+        if not spots:
+            return
+        key = (now.date(), tuple(spots.items()))
+        if (key != self._watch_key or self._watch_updated is None
+                or now - self._watch_updated >= timedelta(minutes=5)):
+            rows = await self._build_watchlist(spots, now.date())
+            self._watch_updated = now
+            self._watch_tokens = {str(t) for t, _ in rows}
+            per_index = 2 * WATCH_EXPIRIES * (2 * ATM_STRIKE_RADIUS + 1)
+            # Incomplete master: subscribe to available contracts and retry discovery.
+            self._watch_key = key if len(self._watch_tokens) == per_index * len(spots) else None
+
+        # Keep displaced strikes through expiry: an open book or a delayed
+        # recorder may still need them. Never remove index, future or manual tokens.
+        sent = set(market_feed.sent_nfo())
+        expired = sorted(t for t, expiry in self._watch_expiry.items() if expiry < now.date())
+        for i in range(0, len(expired), 50):
+            batch = expired[i:i+50]
+            await market_feed.send_unsubscribe("NFO", batch)
+            for t in batch:
+                self._watch_expiry.pop(t, None)
+        missing = sorted(self._watch_tokens - sent)
+        for i in range(0, len(missing), 50):
+            await market_feed.send_subscribe("NFO", missing[i:i+50])
+            if i + 50 < len(missing):
+                await asyncio.sleep(0.05)
+
+    async def _build_watchlist(self, spots=None, as_of=None) -> list[tuple[str, str]]:
         """
         Returns list of (token, symbol) for:
           - Nifty CE/PE, the WATCH_EXPIRIES nearest expiries, ATM ± ATM_STRIKE_RADIUS strikes
           - BankNifty CE/PE, the same
-        Built at startup only: restart the backend each trading morning.
+        Startup may seed from history. Refreshes use only supplied market prices.
         """
         result = []
         async with AsyncSessionLocal() as db:
             for underlying in ["NIFTY", "BANKNIFTY"]:
-                expiries = await get_active_expiries(db, underlying, as_of=trading_day())
+                if spots is not None and underlying not in spots:
+                    continue
+                expiries = await get_active_expiries(db, underlying, as_of=as_of or trading_day())
                 if not expiries:
                     logger.warning("No expiries found for %s", underlying)
                     continue
 
 
                 # Get approximate ATM from spot LTP via REST
-                spot_ltp = await self._get_spot_ltp(underlying)
+                spot_ltp = spots[underlying] if spots is not None else await self._get_spot_ltp(underlying)
                 if spot_ltp:
                     step = 50 if underlying == "NIFTY" else 100
                     atm = round(spot_ltp / step) * step
@@ -342,6 +406,7 @@ class MarketManager:
                     instruments = await get_option_tokens(db, underlying, expiry, strike_range)
                     for inst in instruments:
                         result.append((inst.token, inst.symbol))
+                        self._watch_expiry[str(inst.token)] = expiry
                         tick_writer.register_symbol(inst.token, inst.symbol)
                     logger.info("[%s] watchlist: %d options for expiry %s",
                                 underlying, len(instruments), expiry)

@@ -59,10 +59,10 @@ def test_book(runtime_ctx, sqlite_db, monkeypatch, strategy, price, vol, opened,
         "current_regime_v2",
         lambda u: SimpleNamespace(data_ok=True, vol=vol),
     )
-    stub_select(
-        monkeypatch,
-        fake_candidate(ltp=price, bid=price - 0.1, ask=price + 0.1, tick_age_s=1),
-    )
+    candidate = fake_candidate(ltp=price, bid=price - .1, ask=price + .1, tick_age_s=1)
+    runtime_ctx.market.put_tick(candidate.token, price, bid=candidate.bid, ask=candidate.ask, age_s=1)
+    candidate.source_tick = dict(runtime_ctx.market.kv["tick:" + candidate.token])
+    stub_select(monkeypatch, candidate)
     signal = make_signal(strategy=strategy, sl_pct=0.2, target_pct=0.4)
     rc = with_cfg(runtime_ctx, capital=80000, max_lots_per_trade=1)
     rc = with_params(

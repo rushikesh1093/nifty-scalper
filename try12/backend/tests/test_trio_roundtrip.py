@@ -92,6 +92,7 @@ def afternoon(rc, extra):
         (PM, "retry"),
         (PM, "late-pm"),
         (MOM, "wait"),
+        (MOM, "repriced"),
         (MOM, "halt"),
         (MOM, "malformed"),
         (MOM, "stale-vix"),
@@ -160,7 +161,7 @@ def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, book, name, stamp):
             bar["open"] = bar["high"] + 1
         else:
             feed.put_tick("26017", 15, age_s=90)
-    elif stamp in ("wait", "halt"):
+    elif stamp in ("wait", "halt", "repriced"):
         load_market(rc, "2026-10-14T13:00")
         original = pe.risk_gate.enter
 
@@ -170,6 +171,10 @@ def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, book, name, stamp):
                     return True, "test halt during selection"
                 from app.services.trading.mode_manager import mode_manager
                 monkeypatch.setattr(mode_manager, "kill_switch_state", halted)
+            elif stamp == "repriced":
+                for key, tick in feed.kv.items():
+                    if key.startswith("tick:") and tick.get("best_ask"):
+                        tick["best_ask"] += 1
             else:
                 rc.clock.advance(seconds=65)
             return await original(*args, **kwargs)
@@ -205,7 +210,7 @@ def test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, book, name, stamp):
             clue = {"gap": "09:20", "malformed": "delayed entry", "stale-vix": "VIX quote"}[stamp]
             assert any(clue in reason for _, reason in blocked), blocked
             return
-        if stamp in ("wait", "halt"):
+        if stamp in ("wait", "halt", "repriced"):
             assert not run(_rows(rc, PaperPosition))
             expected = "KILL_SWITCH" if stamp == "halt" else "QUOTE_STALE"
             assert len(signals) == 1 and any(code == expected for code, _ in blocked)

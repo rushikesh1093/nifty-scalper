@@ -28,6 +28,7 @@ from scripts.observer_metrics import local, metrics
 ROOT = TRIAL.parents[1] / "intelligence_data"
 SHADOW = TRIAL.parents[1] / "shadow_data" / "momentum.sqlite3"
 LOG = logging.getLogger("intelligence")
+EXPECTED_CONTRACTS = 168
 SLOTS = {
     "08:55": "Database, Redis and authentication",
     "09:05": "Contracts and profiles",
@@ -249,13 +250,13 @@ def health(parts, books, cap, now):
     ):
         issues.append("Recorder unavailable or stale")
     if now.strftime("%H:%M") >= "09:05" and (
-        cap.get("contracts") != 168 or h.get("subscriptions") != 173
+        cap.get("contracts") != EXPECTED_CONTRACTS or (h.get("subscriptions") or 0) < 173
     ):
         issues.append("Check option coverage and subscriptions")
     if in_session(now):
         if not cap.get("received"):
             issues.append("No option ticks")
-        if now.strftime("%H:%M") >= "09:20" and (cap.get("fresh") or 0) < 168:
+        if now.strftime("%H:%M") >= "09:20" and (cap.get("fresh") or 0) < EXPECTED_CONTRACTS:
             issues.append("Incomplete fresh bid/ask coverage")
         if monitor.get("market", {}).get("status") != "OK":
             issues.append("Check candle and quote integrity")
@@ -298,6 +299,56 @@ def daily(data, day):
     return report
 
 
+def session_coverage(db, now, report):
+    """Use the actual rotating contract set. Capture emits one row per
+    expected token even when no tick exists. A batch must also meet the
+    independent subscription count check, not just cover its own subset.
+    """
+    start = now.replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
+    end = now.replace(hour=15, minute=30, second=0, microsecond=0).timestamp()
+    valid_samples = minutes = complete = 0
+    by_token = {}
+    for token, expected, valid in db.execute(
+        """SELECT token, count(*), sum(ok) FROM
+           (SELECT token, cast(at/60 AS INTEGER) AS m, max(valid) AS ok
+            FROM quotes WHERE at>=? AND at<? GROUP BY token,m) GROUP BY token""",
+        (start, end),
+    ):
+        by_token[token] = {"expected_minutes": expected, "valid_minutes": valid}
+    for n, good, full in db.execute(
+        """SELECT sum(good), max(good), max(total=? AND good=total) FROM
+           (SELECT at, count(*) AS total, sum(valid) AS good FROM quotes
+            WHERE at>=? AND at<? GROUP BY at) GROUP BY cast(at/60 AS INTEGER)""",
+        (EXPECTED_CONTRACTS, start, end),
+    ):
+        valid_samples += n
+        minutes += int(good > 0)
+        complete += full
+    gaps = []
+    for name, book in report.items():
+        for t in book["trades"]:
+            if not t["exit"]:
+                gaps.append([name, t["id"], "open"])
+                continue
+            detail = t.get("sizing") or {}
+            for leg, side in (("entry", "ask"), ("exit", "bid")):
+                quote = detail.get(leg + "_quote") or {}
+                if (not quote.get("ts") or quote.get("age_s") is None
+                        or not quote.get("best_" + side)
+                        or t.get(leg + "_source") != side.upper()):
+                    gaps.append([name, t["id"], leg + " quote unverified"])
+            first, last = (int(local(t[k]).timestamp() // 60) for k in ("entry", "exit"))
+            covered = db.execute(
+                """SELECT count(distinct cast(at/60 AS INTEGER)) FROM quotes
+                   WHERE token=? AND valid=1 AND at>=? AND at<?""",
+                (t["token"], first * 60, (last + 1) * 60),
+            ).fetchone()[0]
+            if covered != last - first + 1:
+                gaps.append([name, t["id"], "missing contract minute"])
+    return {"valid_samples": valid_samples, "minutes_with_quotes": minutes,
+            "complete_minutes": complete, "contracts": by_token, "trade_gaps": gaps}
+
+
 def archive(db, now, data, issues, cap):
     day = str(now.date())
     hm = now.strftime("%H:%M")
@@ -322,12 +373,7 @@ def archive(db, now, data, issues, cap):
                     "SELECT slot,result FROM checks WHERE day=?", (day,)
                 )
             }
-            start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-            rows, minutes = db.execute(
-                "SELECT count(*),count(distinct cast(at/60 as int)) FROM quotes WHERE at>=? AND valid=1",
-                (start,),
-            ).fetchone()
-            coverage = {"valid_samples": rows, "minutes_with_quotes": minutes}
+            coverage = session_coverage(db, now, report)
             eligible = (
                 len(report) == 3
                 and all(
@@ -336,7 +382,8 @@ def archive(db, now, data, issues, cap):
                 and not issues
                 and len(checks) == len(SLOTS)
                 and not any(checks.values())
-                and minutes >= 350
+                and coverage["complete_minutes"] >= 350
+                and not coverage["trade_gaps"]
             )
             body = {
                 "day": day,

@@ -46,6 +46,12 @@ create table if not exists opt_min (
     ltp real, bid real, ask real, oi integer, volume_cum integer,
     primary key (token, minute));
 create index if not exists ix_opt_min_minute on opt_min (minute, underlying, expiry);
+-- The minute key is not the time the quote was available. Legacy archives
+-- have no companion row and cannot establish quote age or executable size.
+create table if not exists opt_quote_evidence (
+    minute text not null, token text not null, received_at text not null,
+    exchange_ts integer, bid_qty integer, ask_qty integer,
+    primary key (minute, token));
 create table if not exists spot_min (minute text not null, underlying text not null, ltp real,
     primary key (underlying, minute));
 create table if not exists days (day text primary key, source text, opt_rows integer,
@@ -78,7 +84,8 @@ class _Agg:
         self.opt: dict = {}
         self.spot: dict = {}
 
-    def add(self, token, symbol, exchange, ts: datetime, ltp, bid, ask, oi, volume):
+    def add(self, token, symbol, exchange, ts: datetime, ltp, bid, ask, oi, volume,
+            exchange_ts=None, bid_qty=None, ask_qty=None):
         minute = _minute(ts)
         if minute is None:
             return
@@ -99,6 +106,8 @@ class _Agg:
         prices = tuple(float(x or 0) for x in (ltp, bid, ask))
         if not reason(minute, meta[1], *prices):
             row["ltp"], row["bid"], row["ask"] = prices
+            row.update(received_at=ts.astimezone(timezone.utc).isoformat(),
+                       exchange_ts=exchange_ts, bid_qty=bid_qty, ask_qty=ask_qty)
         elif row["bid"] is None:
             row["ltp"] = prices[0] or None
         if oi and int(float(oi)) > 0:
@@ -122,7 +131,8 @@ def from_backup(path: Path) -> _Agg:
     rows.sort(key=lambda r: r["timestamp"])
     for r in rows:
         agg.add(r["token"], r["symbol"], r["exchange"], datetime.fromisoformat(r["timestamp"]),
-                _num(r["ltp"]), _num(r["best_bid"]), _num(r["best_ask"]), _num(r["oi"]), _num(r["volume"]))
+                _num(r["ltp"]), _num(r["best_bid"]), _num(r["best_ask"]), _num(r["oi"]), _num(r["volume"]),
+                _num(r.get("exchange_ts")), _num(r.get("best_bid_qty")), _num(r.get("best_ask_qty")))
     return agg
 
 
@@ -135,12 +145,13 @@ async def from_postgres(day: date) -> _Agg:
     async with AsyncSessionLocal() as db:
         await db.execute(text("set transaction read only"))
         res = await db.stream(text(
-            "select token, symbol, exchange, timestamp, ltp, best_bid, best_ask, oi, volume "
-            "from ticks where timestamp >= :s and timestamp < :e order by timestamp"),
+            "select token, symbol, exchange, timestamp, ltp, best_bid, best_ask, oi, volume, "
+            "exchange_ts, best_bid_qty, best_ask_qty "
+            "from ticks where timestamp >= :s and timestamp < :e order by timestamp, id"),
             {"s": start, "e": end})
         async for r in res:
             agg.add(r.token, r.symbol, r.exchange, r.timestamp, r.ltp, r.best_bid, r.best_ask,
-                    r.oi, r.volume)
+                    r.oi, r.volume, r.exchange_ts, r.best_bid_qty, r.best_ask_qty)
     return agg
 
 
@@ -157,6 +168,11 @@ async def postgres_days() -> list[date]:
 
 def write_day(con: sqlite3.Connection, day: str, agg: _Agg, source: str) -> tuple[int, int]:
     con.execute("delete from opt_min where minute like ?", (f"{day}T%",))
+    con.execute("delete from opt_quote_evidence where minute like ?", (f"{day}T%",))
+    con.executemany(
+        "insert into opt_quote_evidence values "
+        "(:minute, :token, :received_at, :exchange_ts, :bid_qty, :ask_qty)",
+        (row for row in agg.opt.values() if "received_at" in row))
     con.execute("delete from spot_min where minute like ?", (f"{day}T%",))
     con.executemany(
         "insert into opt_min values (:minute, :token, :underlying, :symbol, :expiry, :strike, :opt, "

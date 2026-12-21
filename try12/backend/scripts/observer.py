@@ -107,6 +107,11 @@ async def chain(cache, now):
             "expiries": sorted({str(r.expiry) for r in rows}),
             "lots": sorted({r.lot_size for r in rows}),
             "gaps": gaps(bars, now),
+            "completed_today": len({
+                t.replace(second=0, microsecond=0) for b in bars
+                if (t := try_normalize_candle_timestamp(b.get("timestamp")))
+                and t.date() == now.date() and in_session(t) and t < now.replace(second=0, microsecond=0)
+            }),
             "usable": usable if in_session(now) else None,
             "quotes": quotes,
         }
@@ -166,10 +171,17 @@ def health_checks(parts, now):
         issues.append("Check broker session, feed and Redis")
     if health and health.get("low_disk"):
         issues.append("Low disk space")
-    if health and health.get("subscriptions") != 173:
-        issues.append("Subscription count differs from expected 173")
+    if health and (health.get("subscriptions") or 0) < 173:
+        issues.append("Fewer than 173 core subscriptions")
     runner = parts.get("runner", {})
     for block in runner.get("blockers") or []:
+        if block.get("code") == "INSUFFICIENT_CANDLES":
+            # A normal warm-up is not a feed outage. Never suppress a real gap.
+            u = parts.get("chain", {}).get(block.get("underlying"), {})
+            elapsed = now.hour * 60 + now.minute - (9 * 60 + 15)
+            if (0 <= elapsed < 20 and u and not u.get("gaps")
+                    and u.get("completed_today", -1) >= elapsed):
+                continue
         if block.get("severity") == "blocking" and block.get("code") != "MARKET_CLOSED":
             issues.append("Current · " + str(block.get("message") or block.get("code")))
     if runner and not runner.get("runner_running"):

@@ -31,26 +31,20 @@ from app.services.cache.redis_client import redis_cache
 from app.services.replay.cli import create_sqlite_schema
 from app.services.trading import paper_engine as pe
 from app.services.trading import strategy_runner as sr
-from app.services.trading.no_trade import ReasonCode, Stage
+from app.services.trading.trial_retry import RETRY, retry_eligible
 from app.services.trading.strategy_orchestrator import strategy_orchestrator
 
 ROOT = Path(__file__).resolve().parents[1] / "forward_data"
-RETRY = {"MOMENTUM_BURST", "AFTERNOON_CONTINUATION"}
 TRIO = RETRY | {"EMA_RSI_PULLBACK_15M"}
 log = logging.getLogger("forward")
 
 
 def retry_signal(signal, stage, code, details, reading):
-    if (
-        signal.underlying == "NIFTY"
-        and signal.strategy_name in RETRY
-        and signal.sl_pct == 0.20
-        and stage == Stage.SIZING
-        and code == ReasonCode.SIZED_TO_ZERO
-        and details.get("binding_clamp") == "max_risk_per_trade"
-        and reading
-        and reading.data_ok
-        and reading.vol == "NORMAL"
+    if retry_eligible(
+        underlying=signal.underlying, strategy=signal.strategy_name,
+        original_stop=signal.sl_pct, stage=stage, code=code,
+        clamp=details.get("binding_clamp"), data_ok=bool(reading and reading.data_ok),
+        vol=reading.vol if reading else None,
     ):
         return replace(
             signal,

@@ -116,6 +116,32 @@ def entry_fill(ltp: float, bid, ask, age_s: Optional[float], params) -> tuple[fl
     return (ceil_tick(price) if params.forward_trio else round(price, 2)), "LTP_FALLBACK"
 
 
+def unchanged_entry_quote(original, final, age, expected_price, qty, params):
+    """Reject stale, regressing or repriced quotes before committing an entry."""
+    if not original or not final or qty <= 0:
+        return False
+    try:
+        bid, ask, ltp = (float(final[k]) for k in ("best_bid", "best_ask", "ltp"))
+        if not all(math.isfinite(v) and v > 0 for v in (bid, ask, ltp)):
+            return False
+        if final.get("token") and original.get("token") and final["token"] != original["token"]:
+            return False
+        if not quote_valid(bid, ask, age, params) or ask != float(original["best_ask"]):
+            return False
+        if (ask - bid) * 200 / (ask + bid) > params.max_spread_pct:
+            return False
+        def received(t):
+            dt = datetime.fromisoformat(t["ts"])
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        if received(final) < received(original):
+            return False
+        if float(final.get("exchange_ts") or 0) < float(original.get("exchange_ts") or 0):
+            return False
+        return entry_fill(ltp, bid, ask, age, params) == (expected_price, "ASK")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
+
+
 def exit_fill(trigger_price: float, ltp: Optional[float], bid, ask, age_s: Optional[float],
               reason: str, params) -> tuple[float, str]:
     """(price, exit_fill_source). *ltp* is the observed price that triggered the
@@ -229,6 +255,21 @@ def statutory_charges(buy_value: float, sell_value: float, brokerage_amount: flo
 def net_pnl(gross: float, brokerage_amount: float, charges: float) -> float:
     """The identity every position and summary satisfies: gross − brokerage − charges."""
     return round(gross - brokerage_amount - charges, 2)
+
+
+def liquidation_totals(pos, price: float, p) -> tuple[float, float, float, float]:
+    """Whole-position totals at an executable exit, including any banked partial."""
+    qty = pos.quantity
+    lots = qty // pos.lot_size if pos.lot_size else pos.lots
+    closing = brokerage(max(lots or 0, 1), p)
+    paid = round((pos.brokerage or 0.0) + closing, 2)
+    # Entry brokerage is already in paid. Include its GST basis exactly once,
+    # even when a flat-fee entry was subsequently split across two closes.
+    entry_fee = 0 if pos.partial_closed and p.brokerage_flat_per_order else closing
+    charges = statutory_charges(pos.actual_entry * qty, price * qty, entry_fee + closing, p)
+    taxes = round((pos.statutory_charges or 0.0) + charges, 2)
+    gross = round((pos.gross_pnl or 0.0) + round((price - pos.actual_entry) * qty, 2), 2)
+    return gross, paid, taxes, net_pnl(gross, paid, taxes)
 
 
 def expected_round_trip_cost(entry_price: float, quantity: int, lots: int, params) -> float:

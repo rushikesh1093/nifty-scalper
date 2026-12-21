@@ -53,6 +53,12 @@ def ledger(now, entered=False):
         "symbol": "ABC",
         "signal": "S",
         "token": "123",
+        "entry_source": "ASK",
+        "exit_source": "BID",
+        "sizing": {
+            "entry_quote": dict(quote(AT), age_s=2),
+            "exit_quote": dict(quote(AT + timedelta(minutes=2)), age_s=0),
+        },
         "qty": 65,
         "entry": (AT + timedelta(seconds=2)).isoformat(),
         "exit": (AT + timedelta(minutes=2)).isoformat(),
@@ -99,7 +105,7 @@ def parts(now):
 
 
 def cap(now):
-    return {"at": now.isoformat(), "contracts": 168, "fresh": 168, "received": 168}
+    return {"at": now.isoformat(), "contracts": c.EXPECTED_CONTRACTS, "fresh": 168, "received": 168}
 
 
 @pytest.fixture
@@ -179,7 +185,9 @@ def test_alerts():
     assert any("ledger" in i for i in issues)
 
 
-def test_full_day_and_http(root):
+def test_full_day_and_http(root, monkeypatch):
+    # The synthetic universe in this test contains just ITEM.
+    monkeypatch.setattr(c, "EXPECTED_CONTRACTS", 1)
     start = AT.replace(hour=9, minute=15)
     with closing(c.connect(root)) as db:
         record(

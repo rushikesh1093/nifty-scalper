@@ -231,6 +231,8 @@ def modeled(q, book, variant, capital, sessions, signals, stress=None):
     decisions = {}
     for e, d in zip(es, log, strict=True):
         key = e["at"], e["name"]
+        if d["result"] == "RETRY_INELIGIBLE":
+            continue
         if key in decisions and decisions[key]["result"] not in (
             "STRATEGY_RISK_LIMIT",
             "SIZED_TO_ZERO",
@@ -254,6 +256,8 @@ def modeled(q, book, variant, capital, sessions, signals, stress=None):
             "strategy": e["name"],
             "result": d["result"],
             "fallback_reason": d.get("fallback_reason"),
+            "original_rejection": d.get("original_rejection"),
+            "binding_clamp": d.get("binding_clamp"),
             "move": move,
             "choices": candidates.get(key, []),
             "budget": d.get("premium_budget"),
@@ -296,6 +300,9 @@ def pack(book, variant, capital, rows, decisions):
         "rows": rows,
         "decisions": decisions,
         "stats": summary(rows),
+        **({"unverified_exits": sum(r["exit_timing"] != "ON_TIME" for r in rows),
+            "on_time_stats": summary([r for r in rows if r["exit_timing"] == "ON_TIME"])}
+           if rows and all("exit_timing" in r for r in rows) else {}),
     }
 
 

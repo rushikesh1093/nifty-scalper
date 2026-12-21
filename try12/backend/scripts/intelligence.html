@@ -77,6 +77,7 @@ function render(){
  ['Writer',w?(w.running?'Running':'Stopped'):'Unknown',w?.commit_uncertain?'Reconcile last transaction':'Database persistence'],
  ['Pending ticks',w?.pending,'Queue and in-flight batch'],
  ['Quote rejects / failures',w?[w.quote_rejections??0,w.quote_failures??0].join(' / '):null,'Invalid or late packets / Redis errors'],
+ ['Future timestamps',w?.future_quotes??null,'Exchange ahead of receipt. Check Windows time sync. Included in quote rejects.'],
  ['Dropped / rejected',w?[w.dropped,w.rejected].join(' / '):null,'Queue overflow / invalid or late ticks'],
  ['Write failures / cache gaps',w?[w.failures,w.cache_errors].join(' / '):null,'Inspect logs and compare stored minutes'],
  ['Expected / sent / fresh',c?[c.expected,c.sent,c.fresh].join(' / '):null,d.live?'Current strike window':'Outside session'],

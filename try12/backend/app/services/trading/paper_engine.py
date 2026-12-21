@@ -428,16 +428,28 @@ class PaperEngine:
 
         async def _insert(db: AsyncSession) -> tuple[int, int]:
             minute = entry_clock.source_minute.get()
-            if params().forward_trio and minute is not None:
-                selected_tick = getattr(selected, "source_tick", None)
-                age = _tick_age_seconds(selected_tick)
-                if (not entry_clock.current(minute, now_ist()) or age is None
-                        or age > params().stale_tick_seconds):
-                    raise entry_clock.ExpiredEntry("Bar or selected quote expired during selection")
-                pos.entry_time = now_utc()
-                pos.sizing_detail = {**(pos.sizing_detail or {}),
-                                     "source_minute": minute.isoformat(),
-                                     "entry_quote": fills.quote_record(selected_tick, age, qty, "ask")}
+            if p.forward_trio:
+                # Exposure was locked against the original sizing. Never silently
+                # reprice a changed ask against that reservation.
+                original = selected.source_tick
+                final = await market().get_tick(selected.token)
+                now = now_utc()
+                age = fills.tick_age_seconds(final, now)
+                evidence = {
+                    "selected_quote": fills.quote_record(original, selected.tick_age_s, qty, "ask"),
+                    "entry_quote": fills.quote_record(final, age, qty, "ask"),
+                    "checked_at": now.isoformat(),
+                }
+                if minute is not None:
+                    evidence["source_minute"] = minute.isoformat()
+                    if not entry_clock.current(minute, now_ist()):
+                        raise entry_clock.ExpiredEntry("Source bar expired during selection", evidence)
+                if not fills.unchanged_entry_quote(original, final, age, actual_entry, qty, p):
+                    raise entry_clock.ExpiredEntry("Selected quote changed or expired", evidence)
+                pos.entry_time = now
+                pos.entry_price = float(final["ltp"])
+                pos.entry_slippage = round(actual_entry - pos.entry_price, 2)
+                pos.sizing_detail = {**(pos.sizing_detail or {}), **evidence}
             sig_id = await self._save_signal(
                 signal, SignalStatus.SELECTED, selected=selected, sl=sl, tgt=tgt, rr=rr,
                 db=db, commit=False, selection=result)
@@ -463,7 +475,8 @@ class PaperEngine:
                     insert=_insert)
         except entry_clock.ExpiredEntry as exc:
             await self._reject(signal, Stage.ENTRY, no_trade.ReasonCode.QUOTE_STALE,
-                               str(exc), selection=result)
+                               exc.args[0], selection=result,
+                               context=exc.args[1] if len(exc.args) > 1 else {})
             return False
         except Exception as exc:
             # The transaction rolled back: no row exists and nothing is held.
@@ -1223,26 +1236,8 @@ class PaperEngine:
 
             # Remaining-lot P&L (pos.quantity already reflects the partial)
             close_qty = pos.quantity
-            close_gross = round((actual_exit - pos.actual_entry) * close_qty, 2)
-
-            # Brokerage for the lots closed NOW; pos.brokerage already holds the
-            # entry leg and any partial's exit leg.
-            remain_lots = (close_qty // pos.lot_size) if pos.lot_size else pos.lots
-            remain_lots = max(remain_lots or 0, 1)
-            close_brok_now = fills.brokerage(remain_lots, p)
-            total_brok  = round((pos.brokerage or 0.0) + close_brok_now, 2)
-
-            # Statutory charges for the quantity closed now (both legs; GST base
-            # = entry-leg + exit-leg brokerage of these lots)
-            charges = fills.statutory_charges(
-                pos.actual_entry * close_qty, actual_exit * close_qty,
-                2 * close_brok_now, p,
-            )
-            total_charges = round((pos.statutory_charges or 0.0) + charges, 2)
-
-            # Accumulate on top of any partial-close P&L already stored
-            total_gross = round((pos.gross_pnl or 0) + close_gross, 2)
-            total_net   = fills.net_pnl(total_gross, total_brok, total_charges)
+            total_gross, total_brok, total_charges, total_net = fills.liquidation_totals(
+                pos, actual_exit, p)
 
             # Quantity-weighted exit across the partial and final legs, and R
             # against the initial risk only (§8.4). Gross R is the glossary's

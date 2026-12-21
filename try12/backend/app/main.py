@@ -281,6 +281,7 @@ async def health():
         "sent_nfo": market_feed.sent_nfo(),
         "writer": {**tick_writer.diagnostics(),
                    "quote_rejections": market_manager.cache_rejections,
+                   "future_quotes": market_manager.future_quotes,
                    "quote_failures": market_manager.cache_failures},
         "disk_free_gb":    disk_free,
         "low_disk":        low_disk,
