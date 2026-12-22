@@ -13,6 +13,9 @@ td,th{padding:10px;border-bottom:1px solid #31434e}th{font-weight:500;font-size:
 <strong id="state">Checking worker...</strong><p id="period"></p>
 <section><table><thead><tr><th>Account</th><th>Entries</th><th>Open</th><th>Gross</th><th>Brokerage</th><th>Taxes &amp; fees</th><th>Net</th><th>Max DD</th></tr></thead><tbody id="books"></tbody></table></section>
 <small>Both accounts measured since shadow launch. P&amp;L and drawdown use closed trades. Slippage is included in fills.</small>
+<h2>Afternoon Continuation · Shadow only</h2>
+<section><strong id="trail">Checking protection…</strong>
+<p>Only sizing retries qualify. At a gain of 2R the premium stop begins following the highest qualifying price by 1R. Advances require a fresh, valid quote and bid size covering the position. Risk (1R) is the entry fill minus the initial stop.</p></section>
 <h2>Momentum Burst fallback</h2>
 <section><strong id="stats"></strong><div id="skip"></div>
 <p>After normal selection and any eligible sizing retry fail the risk limit, check one strike in the money and two or three strikes out of the money. Keep the same expiry and risk limits.</p></section>
@@ -32,10 +35,14 @@ el('period').textContent='Since '+stamp(d.since)+' IST / Updated '+stamp(d.updat
 el('books').replaceChildren();el('recent').replaceChildren();
 for(const [label,b] of [['Shadow',d.shadow],['Original',d.current]])row('books',[label,b.entries,b.open,...[b.gross,b.brokerage,b.charges,b.net,b.drawdown].map(money)]);
 const m=d.momentum;
+const trail=m.afternoon_retry_trail;
+el('trail').textContent=trail?.policy==='PM_RETRY_2R'
+ ? (trail.open.map(p=>p.symbol+' · '+(p.armed?'Trailing':'Waiting for '+money(p.trigger))+' · Stop '+money(p.stop)).join(' / ')||'2R trail enabled · No open retry position')
+ : 'Protection status unavailable';
 el('stats').textContent=m.attempts+' attempts / '+m.entries+' entries / '+money(m.closed_net)+' closed net';
 el('skip').textContent=m.last_skip?'Last fallback rejection - '+m.last_skip:'';
 for(const t of m.recent)row('recent',[t.symbol,t.strategy,t.fallback?'Fallback':'Standard',t.entry,t.exit||'Open',t.net===null?'--':money(t.net)]);
 el('empty').textContent=m.recent.length?'':'No shadow trades yet.';
-}catch{el('state').textContent='No fresh status. Any displayed figures may be stale.'}}
+}catch{el('trail').textContent='Protection status unavailable';el('state').textContent='No fresh status. Any displayed figures may be stale.'}}
 refresh();setInterval(refresh,10000);
 </script></html>

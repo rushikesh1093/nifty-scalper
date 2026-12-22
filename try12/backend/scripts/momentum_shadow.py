@@ -1,6 +1,7 @@
 """Local paper worker. Start separately with python -m scripts.momentum_shadow."""
 
 import asyncio
+import math
 import socket
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -11,10 +12,12 @@ from pathlib import Path
 import uvicorn
 from fastapi import FastAPI
 from fastapi.responses import FileResponse
-from sqlalchemy import select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-from app.db.models.paper_trade import PaperPosition, StrategySignal
+from app.db.models.paper_trade import PaperPosition, StrategySignal, TradingMode
+from app.db.models.risk import PositionEvent
+from app.runtime.context import ctx, now_utc, params, sessions
 from app.services.trading import fills
 from app.services.trading import paper_engine as pe
 from app.services.trading.no_trade import ReasonCode, Stage
@@ -23,6 +26,8 @@ from scripts import forward_trial as trial
 
 BOOK = Path(__file__).resolve().parents[1] / "shadow_data" / "momentum.sqlite3"
 MOM = "MOMENTUM_BURST"
+PM = "AFTERNOON_CONTINUATION"
+TRAIL_LABEL = "PM_RETRY_2R"
 extra_expiry: ContextVar[date | None] = ContextVar("extra_expiry", default=None)
 
 
@@ -62,7 +67,68 @@ class TryExtraStrikes(Exception):
     pass
 
 
+def retry_levels(pos):
+    """Premium risk stays anchored to the original fill and stop, even after restart."""
+    if (pos.mode != TradingMode.PAPER or pos.strategy_name != PM
+            or pos.underlying != "NIFTY"
+            or (pos.entry_indicators or {}).get("trial_retry") is not True):
+        return None
+    entry, initial = pos.actual_entry, pos.initial_stop_loss
+    if not (entry and initial and math.isfinite(entry) and 0 < initial < entry):
+        return None
+    risk = round(entry - initial, 2)
+    return (risk, round(entry + 2 * risk, 2)) if risk > 0 else None
+
+
 class ShadowEngine(trial.TrialEngine):
+    async def _check_plan(self, pos, plan, ltp, tick):
+        # Normal exits have priority. A closed row cannot be updated below.
+        await super()._check_plan(pos, plan, ltp, tick)
+        levels = retry_levels(pos)
+        if not levels or plan.strategy != PM or not tick:
+            return
+        risk, trigger = levels
+        if not math.isfinite(ltp) or ltp < trigger:
+            return
+        new_stop = fills.floor_tick(ltp - risk)
+        old_stop = max(pos.stop_loss or 0, pos.trailing_sl or 0)
+        if new_stop <= old_stop:
+            return
+        age = fills.tick_age_seconds(tick, now_utc())
+        if not fills.quote_valid(tick.get("best_bid"), tick.get("best_ask"), age, params()):
+            return
+        # Match the recorded-tick replay when advancing the stop. This must
+        # never block an existing protective exit, which runs before this hook.
+        depth = tick.get("best_bid_qty")
+        if not isinstance(depth, (int, float)) or not math.isfinite(depth) or depth < pos.quantity:
+            return
+        # The stored stop is the high-water mark less 1R. Update it and its
+        # audit event atomically, never relaxing a concurrent, tighter stop.
+        run_id = ctx().run_id
+        async with sessions()() as db:
+            advanced = await db.execute(
+                update(PaperPosition)
+                .where(
+                    PaperPosition.id == pos.id,
+                    PaperPosition.run_id == run_id,
+                    PaperPosition.is_open.is_(True),
+                    PaperPosition.stop_loss == pos.stop_loss,
+                    func.coalesce(PaperPosition.trailing_sl, 0) < new_stop,
+                )
+                .values(stop_loss=new_stop, trailing_sl=new_stop)
+            )
+            if advanced.rowcount != 1:
+                return
+            db.add(PositionEvent(
+                position_id=pos.id, run_id=run_id, event_type="TRAIL_ADVANCE",
+                occurred_at=now_utc(), price=float(ltp), from_value=old_stop,
+                to_value=new_stop, tier_label=TRAIL_LABEL,
+                detail={"risk": risk, "trigger": trigger,
+                        "quote": fills.quote_record(tick, age, pos.quantity, "bid")},
+            ))
+            await db.commit()
+        pos.stop_loss = pos.trailing_sl = new_stop
+
     async def _reject(self, signal, stage, code, reason, **kw):
         if extra_expiry.get() is not None:
             return await pe.PaperEngine._reject(self, signal, stage, code, reason, **kw)
@@ -127,6 +193,14 @@ async def audit(db):
     ]
     return {
         "attempts": len(attempts),
+        "afternoon_retry_trail": {
+            "policy": TRAIL_LABEL, "activate_r": 2, "distance_r": 1,
+            "open": [
+                {"symbol": p.symbol, "risk": levels[0], "trigger": levels[1],
+                 "stop": p.trailing_sl or p.stop_loss, "armed": p.trailing_sl is not None}
+                for p in positions if p.is_open and (levels := retry_levels(p))
+            ],
+        },
         "entries": len(extra),
         "closed_net": round(sum(p.net_pnl for p in extra if not p.is_open), 2),
         "last_skip": next(
