@@ -16,6 +16,10 @@ td,th{padding:10px;border-bottom:1px solid #31434e}th{font-weight:500;font-size:
 <h2>Afternoon Continuation · Shadow only</h2>
 <section><strong id="trail">Checking protection…</strong>
 <p>Only sizing retries qualify. At a gain of 2R the premium stop begins following the highest qualifying price by 1R. Advances require a fresh, valid quote and bid size covering the position. Risk (1R) is the entry fill minus the initial stop.</p></section>
+<h2>Regular Afternoon Continuation · Observation only</h2>
+<section><strong id="stallState">Waiting for comparison data</strong>
+<p>After +2R, watch for 15 minutes without a new closing high, an adverse five-minute NIFTY candle and a falling premium. The comparison uses a recorded bid and never changes a paper exit. Times in IST. Difference is experimental net minus actual net.</p>
+<table><thead><tr><th>Entry / option</th><th>State</th><th>Missing min</th><th>Signal</th><th>Experimental exit / net</th><th>Actual exit / net</th><th>Difference</th></tr></thead><tbody id="stallRows"></tbody></table></section>
 <h2>Momentum Burst fallback</h2>
 <section><strong id="stats"></strong><div id="skip"></div>
 <p>After normal selection and any eligible sizing retry fail the risk limit, check one strike in the money and two or three strikes out of the money. Keep the same expiry and risk limits.</p></section>
@@ -35,6 +39,11 @@ el('period').textContent='Since '+stamp(d.since)+' IST / Updated '+stamp(d.updat
 el('books').replaceChildren();el('recent').replaceChildren();
 for(const [label,b] of [['Shadow',d.shadow],['Original',d.current]])row('books',[label,b.entries,b.open,...[b.gross,b.brokerage,b.charges,b.net,b.drawdown].map(money)]);
 const m=d.momentum;
+const obs=d.afternoon_comparison;
+el('stallRows').replaceChildren();
+el('stallState').textContent=obs?.error||(obs?.updated?'Last check '+stamp(obs.updated)+(obs.recent.length?'':' · No regular entries yet'):'Comparison unavailable');
+const exitText=x=>x?stamp(x.time)+' / '+(x.net==null?'—':money(x.net)):'—';
+for(const r of obs?.recent||[])row('stallRows',[stamp(r.entry_time)+' '+r.symbol,r.state,r.missing_minutes??'—',r.signal?stamp(r.signal.time):'—',exitText(r.experiment),exitText(r.actual),r.delta==null?'—':money(r.delta)]);
 const trail=m.afternoon_retry_trail;
 el('trail').textContent=trail?.policy==='PM_RETRY_2R'
  ? (trail.open.map(p=>p.symbol+' · '+(p.armed?'Trailing':'Waiting for '+money(p.trigger))+' · Stop '+money(p.stop)).join(' / ')||'2R trail enabled · No open retry position')

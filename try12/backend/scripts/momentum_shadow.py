@@ -23,6 +23,7 @@ from app.services.trading import paper_engine as pe
 from app.services.trading.no_trade import ReasonCode, Stage
 from app.services.trading.option_selector import OptionSelector
 from scripts import forward_trial as trial
+from scripts import shadow_stall
 
 BOOK = Path(__file__).resolve().parents[1] / "shadow_data" / "momentum.sqlite3"
 MOM = "MOMENTUM_BURST"
@@ -258,11 +259,16 @@ async def lifespan(app):
             )
         }
         task = asyncio.create_task(trial.refresh(app, rc, since))
+        app.state.stall = None
+        observer = asyncio.create_task(shadow_stall.monitor(
+            app.state, rc, BOOK.with_name("regular_pm_stall.json")
+        ))
         try:
             yield
         finally:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+            observer.cancel()
+            await asyncio.gather(task, observer, return_exceptions=True)
             await trial.sr.strategy_runner.stop()
             await trial.redis_cache.disconnect()
             await engine.dispose()
@@ -283,6 +289,7 @@ async def status():
             shadow=shadow,
             costs=app.state.costs,
             momentum=await audit(db),
+            afternoon_comparison=getattr(app.state, "stall", None),
         )
 
 
