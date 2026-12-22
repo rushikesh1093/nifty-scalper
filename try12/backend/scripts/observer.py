@@ -82,13 +82,15 @@ async def chain(cache, now):
         ids = [str(r.token) for r in rows]
         raw = await cache.mget(["tick:" + k for k in ids]) if ids else []
         ticks = {k: json.loads(v) if v else None for k, v in zip(ids, raw)}
-        quotes = quote_checks(ticks, now, P.stale_tick_seconds, P.max_spread_pct)
+        # A tick arriving during the instrument lookup is not future-dated.
+        observed = datetime.now(IST)
+        quotes = quote_checks(ticks, observed, P.stale_tick_seconds, P.max_spread_pct)
         usable = 0
         for tick in ticks.values():
             if not tick or not fills.quote_valid(
                 tick.get("best_bid"),
                 tick.get("best_ask"),
-                fills.tick_age_seconds(tick, now),
+                fills.tick_age_seconds(tick, observed),
                 P,
             ):
                 continue

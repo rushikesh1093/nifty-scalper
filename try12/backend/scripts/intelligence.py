@@ -23,7 +23,7 @@ from app.services.market_data.data_health import in_session
 from app.services.market_data.timestamps import IST
 from scripts.intel_analysis import BOOKS, DDL, analyse, compare, record, sample, walk
 from scripts.observer_books import TRIAL, primary, readonly, snapshot, trial, universe
-from scripts.observer_metrics import local, metrics
+from scripts.observer_metrics import P, local, metrics
 
 ROOT = TRIAL.parents[1] / "intelligence_data"
 SHADOW = TRIAL.parents[1] / "shadow_data" / "momentum.sqlite3"
@@ -106,6 +106,41 @@ async def capture(cache, items, now=None):
     return data
 
 
+def capture_summary(rows, now):
+    """Separate market data delivery from the stricter paper quote filter."""
+    fresh, valid, wide, bad_ltp = set(), set(), set(), set()
+    for row in rows:
+        token = row[1]
+        bid, ask, ltp = row[8:11]
+        age = row[17]
+        # sample() normalizes non-finite prices to None. Keep its stored
+        # validity and the token list used for open positions unchanged.
+        if row[-1]:
+            valid.add(token)
+        if (age is None or not 0 <= age <= P.stale_tick_seconds
+                or not bid or not ask or not 0 < bid <= ask):
+            continue
+        fresh.add(token)
+        if not ltp or ltp <= 0:
+            bad_ltp.add(token)
+        elif not row[-1]:
+            wide.add(token)
+    return {
+        "mode": "Recording",
+        "expected": [r[1] for r in rows],
+        "contracts": len({r[1] for r in rows}),
+        "fresh": len(fresh),
+        "fresh_tokens": sorted(fresh),
+        "tokens": sorted(valid),
+        "valid": len(valid),
+        "wide_tokens": sorted(wide),
+        "invalid_ltp": sorted(bad_ltp),
+        "spread_limit": P.quote_max_spread_pct,
+        "received": sum(bool(r[15]) for r in rows),
+        "at": datetime.fromtimestamp(rows[0][0], IST).isoformat() if rows else now.isoformat(),
+    }
+
+
 def store_batch(root, rows):
     if shutil.disk_usage(root).free < 5 * 1024**3:
         raise RuntimeError("Below 5 GiB reserve")
@@ -130,15 +165,7 @@ async def recorder(state, cache):
             if in_session(now):
                 rows = await capture(cache, items)
                 await asyncio.to_thread(store_batch, ROOT, rows)
-                state.capture = {
-                    "mode": "Recording",
-                    "expected": [i[1] for i in items],
-                    "contracts": len(items),
-                    "fresh": sum(r[-1] for r in rows),
-                    "tokens": [r[1] for r in rows if r[-1]],
-                    "received": sum(bool(r[15]) for r in rows),
-                    "at": now.isoformat(),
-                }
+                state.capture = capture_summary(rows, now)
             else:
                 state.capture = {
                     "mode": "Outside session",
@@ -191,7 +218,7 @@ def coverage(backend, cap):
     if not expected or "sent_nfo" not in backend:
         return None
     sent = set(backend["sent_nfo"])
-    fresh = set(cap.get("tokens", []))
+    fresh = set(cap.get("fresh_tokens", cap.get("tokens", [])))
     return {"expected": len(expected), "sent": len(expected & sent),
             "fresh": len(expected & fresh),
             "missing": sorted(expected - sent),
@@ -226,7 +253,7 @@ def health(parts, books, cap, now):
                 and in_session(now)
                 and t["token"] not in cap.get("tokens", [])
             ):
-                issues.append(label + " open contract missing fresh quote")
+                issues.append(label + " open contract missing valid quote")
     if in_session(now) and now.strftime("%H:%M") >= "09:20":
         for k in ("trial", "shadow"):
             if parts[k].get("state") != "Monitoring":
@@ -257,7 +284,9 @@ def health(parts, books, cap, now):
         if not cap.get("received"):
             issues.append("No option ticks")
         if now.strftime("%H:%M") >= "09:20" and (cap.get("fresh") or 0) < EXPECTED_CONTRACTS:
-            issues.append("Incomplete fresh bid/ask coverage")
+            issues.append(f"Incomplete fresh bid/ask coverage ({cap.get('fresh') or 0}/{EXPECTED_CONTRACTS})")
+        if cap.get("invalid_ltp"):
+            issues.append(f"{len(cap['invalid_ltp'])} fresh quotes missing a positive last price")
         if monitor.get("market", {}).get("status") != "OK":
             issues.append("Check candle and quote integrity")
     for label in BOOKS:
