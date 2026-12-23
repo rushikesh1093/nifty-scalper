@@ -16,20 +16,21 @@ if ((Get-CimInstance Win32_ComputerSystem).PartOfDomain -or
     throw 'Unsupported or managed time configuration. No change.'
 }
 if (!(($oldMin -eq 10 -and $oldSpecial -eq 32768) -or
-      ($oldMin -eq 8 -and $oldSpecial -eq 300))) {
+      ($oldMin -eq 8 -and $oldSpecial -eq 300) -or
+      ($oldMin -eq 6 -and $oldSpecial -eq 128))) {
     throw 'Unexpected poll settings. No change.'
 }
-Write-Output "Windows Time MinPollInterval $oldMin -> 8, SpecialPollInterval $oldSpecial -> 300 seconds. Same NTP source."
+Write-Output "Windows Time MinPollInterval $oldMin -> 6, SpecialPollInterval $oldSpecial -> 128 seconds. Same NTP source."
 if (!$Apply -or !$PSCmdlet.ShouldProcess('Windows Time','Update polling and request resynchronization')) { return }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 if (!([Security.Principal.WindowsPrincipal]$identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Administrator approval required. No change.'
 }
 $tool = Join-Path $env:SystemRoot 'System32\w32tm.exe'
-if ($oldMin -ne 8) {
+if ($oldMin -ne 6) {
     try {
-        Set-ItemProperty -LiteralPath $config -Name MinPollInterval -Value 8
-        Set-ItemProperty -LiteralPath $client -Name SpecialPollInterval -Value 300
+        Set-ItemProperty -LiteralPath $config -Name MinPollInterval -Value 6
+        Set-ItemProperty -LiteralPath $client -Name SpecialPollInterval -Value 128
         & $tool /config /update
         if ($LASTEXITCODE -ne 0) { throw 'Windows Time rejected the polling change.' }
     } catch {

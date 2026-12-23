@@ -285,6 +285,8 @@ async def health():
         "session_valid":   session_valid,
         "subscriptions":   subs,
         "sent_nfo": market_feed.sent_nfo(),
+        "clock": market_manager.clock.status(),
+        "delivery_audit": market_manager.audit.status(),
         "delivery": delivery, "publisher": publisher, "minute_recovery": recovery,
         "writer": {**tick_writer.diagnostics(),
                    "quote_rejections": market_manager.cache_rejections,

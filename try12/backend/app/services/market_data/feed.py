@@ -450,7 +450,7 @@ class MarketFeed:
         while self._running and self._ws is ws:
             await asyncio.sleep(1)
             if self._ws is ws and self.guard.should_recycle():
-                logger.warning("No timely index delivery for 20s. Reconnecting feed.")
+                logger.warning("Required feed stalled. Reconnecting feed.")
                 await ws.close(code=1012, reason="stalled index delivery")
                 return
 
@@ -566,7 +566,7 @@ class MarketFeed:
             tick = _parse_binary_tick(message)
             if tick is None:
                 return
-            if tick.token in self._spots:
+            if tick.token in self._spots or tick.token in self.guard.expected:
                 self.guard.observe(tick)
             for handler in self._async_handlers:
                 try:

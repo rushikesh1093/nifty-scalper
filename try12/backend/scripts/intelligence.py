@@ -235,6 +235,19 @@ def health(parts, books, cap, now):
         or not h.get("session_valid")
     ):
         issues.append("Check backend, Redis or broker session")
+    clock = h.get("clock") or {}
+    publisher = h.get("publisher") or {}
+    if clock.get("warning") or clock.get("stale"):
+        issues.append("Check Windows time synchronization or drift")
+    if clock.get("future_warning"):
+        issues.append("Future timestamps rejected in the last minute")
+    if publisher.get("pressure") or publisher.get("degraded"):
+        issues.append("Quote publisher under pressure")
+    if (h.get("delivery") or {}).get("stale"):
+        issues.append("Required market stream stalled")
+    if any(v.get("discrepancies") or v.get("unconfirmed")
+           for v in (h.get("minute_recovery") or {}).values()):
+        issues.append("Index or future has disputed candle evidence")
     current = coverage(h, cap)
     if in_session(now) and current and current["missing"]:
         issues.append(f'{len(current["missing"])} current option tokens missing from subscription sends')
@@ -375,10 +388,58 @@ def session_coverage(db, now, report):
             if covered != last - first + 1:
                 gaps.append([name, t["id"], "missing contract minute"])
     return {"valid_samples": valid_samples, "minutes_with_quotes": minutes,
-            "complete_minutes": complete, "contracts": by_token, "trade_gaps": gaps}
+            "complete_minutes": complete, "contracts": by_token, "trade_gaps": gaps,
+            "outages": quote_outages(db, start, end)}
 
 
-def archive(db, now, data, issues, cap):
+def quote_outages(db, start, end):
+    """Distinguish missing recorder minutes from captures with no valid quotes."""
+    seen = dict(db.execute(
+        """SELECT cast(at/60 AS INTEGER), max(valid) FROM quotes
+           WHERE at>=? AND at<? GROUP BY cast(at/60 AS INTEGER)""", (start, end)))
+    ranges = []
+    for minute in range(int(start // 60), int(end // 60)):
+        if seen.get(minute):
+            continue
+        reason = "no_valid_quotes" if minute in seen else "no_capture"
+        stamp = datetime.fromtimestamp(minute * 60, IST).isoformat()
+        if not ranges or ranges[-1]["reason"] != reason or ranges[-1]["end"] != stamp:
+            ranges.append(dict(reason=reason, start=stamp, minutes=0))
+        ranges[-1]["end"] = datetime.fromtimestamp((minute + 1) * 60, IST).isoformat()
+        ranges[-1]["minutes"] += 1
+    return ranges
+
+
+def validation_reasons(report, issues, checks, coverage):
+    reasons = []
+    if len(report) != 3:
+        reasons.append("Incomplete book set")
+    for label, book in report.items():
+        if not book["evaluated"]:
+            reasons.append(label + " no evaluations")
+        if book["metrics"]["open"]:
+            reasons.append(label + " open positions")
+    reasons.extend(issues)
+    if set(checks) - set(SLOTS):
+        reasons.append("Unexpected check slots")
+    for slot in SLOTS:
+        if slot not in checks:
+            reasons.append(slot + " check missing")
+        elif checks[slot]:
+            reasons.append(slot + " check failed")
+    if coverage["complete_minutes"] < 350:
+        reasons.append("Fewer than 350 complete quote minutes")
+    if coverage["trade_gaps"]:
+        reasons.append("Incomplete execution evidence")
+    return reasons
+
+
+def diagnostics(h):
+    return {k: h.get(k) for k in ("clock", "delivery", "publisher",
+                                   "minute_recovery", "delivery_audit") if h.get(k)}
+
+
+def archive(db, now, data, issues, cap, evidence=None):
     day = str(now.date())
     hm = now.strftime("%H:%M")
     if now.weekday() < 5:
@@ -403,17 +464,8 @@ def archive(db, now, data, issues, cap):
                 )
             }
             coverage = session_coverage(db, now, report)
-            eligible = (
-                len(report) == 3
-                and all(
-                    b["evaluated"] and not b["metrics"]["open"] for b in report.values()
-                )
-                and not issues
-                and len(checks) == len(SLOTS)
-                and not any(checks.values())
-                and coverage["complete_minutes"] >= 350
-                and not coverage["trade_gaps"]
-            )
+            reasons = validation_reasons(report, issues, checks, coverage)
+            eligible = not reasons
             body = {
                 "day": day,
                 "created": now.isoformat(),
@@ -423,6 +475,8 @@ def archive(db, now, data, issues, cap):
                 "coverage": coverage,
                 "checks": checks,
                 "eligible": eligible,
+                "validation_reasons": reasons,
+                "diagnostics": evidence or {},
             }
             db.execute(
                 "INSERT INTO reports VALUES(?,?)",
@@ -460,7 +514,7 @@ def build(root, parts, books, cap, since, now):
         data = analyse(db, books, now)
         for k, b in books.items():
             data[k]["signal_times"] = [s["at"] for s in b["signals"]]
-        schedule, reports, validation = archive(db, now, data, issues, cap)
+        schedule, reports, validation = archive(db, now, data, issues, cap, diagnostics(parts["health"]))
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         samples = db.execute(
             "SELECT count(*) FROM quotes WHERE at>=?", (start.timestamp(),)
@@ -482,6 +536,7 @@ def build(root, parts, books, cap, since, now):
         "recorder": {**cap, "samples": samples, "latest": latest},
         "alerts": issues,
         "health": parts["health"].get("status"),
+        "diagnostics": diagnostics(parts["health"]),
         "subscriptions": parts["health"].get("subscriptions"),
         "coverage": coverage(parts["health"], cap),
         "writer": parts["health"].get("writer"),
