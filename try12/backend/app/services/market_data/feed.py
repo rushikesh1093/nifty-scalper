@@ -51,6 +51,8 @@ import struct
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from app.services.market_data.feed_guard import FeedGuard
+from app.core.config import settings
 from typing import Any, Callable, Optional
 
 import websockets
@@ -272,6 +274,9 @@ class MarketFeed:
         self._sent_nfo: set[str] = set()
         self._subscriptions:    dict[int, list[str]] = {}  # exchange_code → [token,...]
         self._mode:             int = 3   # SNAP_QUOTE by default
+        self.guard = FeedGuard()
+        self._connect_task = None
+        self._spots = {settings.NIFTY_TOKEN, settings.BANKNIFTY_TOKEN}
         self._async_handlers:   list[Callable] = []
         self._running:          bool = False
         self._reconnect_count:  int  = 0
@@ -283,7 +288,8 @@ class MarketFeed:
     # ── Public API ────────────────────────────────────────────────────────────
 
     def add_async_handler(self, handler: Callable):
-        self._async_handlers.append(handler)
+        if handler not in self._async_handlers:
+            self._async_handlers.append(handler)
 
     def subscribe(self, exchange: str, tokens: list[str]):
         code = EXCHANGE_STR_MAP.get(exchange.upper(), NSE_FO)
@@ -301,8 +307,10 @@ class MarketFeed:
             ]
 
     async def start(self):
+        if self._connect_task and not self._connect_task.done():
+            return
         self._running = True
-        asyncio.create_task(self._connect_loop())
+        self._connect_task = asyncio.create_task(self._connect_loop())
 
     async def stop(self):
         self._running = False
@@ -310,6 +318,10 @@ class MarketFeed:
             self._hb_task.cancel()
         if self._ws:
             await self._ws.close()
+        if self._connect_task:
+            self._connect_task.cancel()
+            await asyncio.gather(self._connect_task, return_exceptions=True)
+            self._connect_task = None
         logger.info("MarketFeed stopped.")
 
     @property
@@ -355,7 +367,7 @@ class MarketFeed:
                 lasted = time.monotonic() - opened_at
                 if not self._running:            # stop() closed it: not a failure
                     break
-                if lasted >= STABLE_CONNECTION_S:
+                if self.guard.recycling or lasted >= STABLE_CONNECTION_S:
                     self._reconnect_count = 0
                     continue
                 self._reconnect_count += 1
@@ -409,6 +421,7 @@ class MarketFeed:
             max_size=10 * 1024 * 1024,
             open_timeout=15,
         ) as ws:
+            self.guard.reset()
             self._ws = ws
             logger.info("✅ WebSocket connected. Subscribing %d token groups...",
                         len(self._subscriptions))
@@ -418,17 +431,28 @@ class MarketFeed:
                 self._down_alerted = False
 
             self._hb_task = asyncio.create_task(self._heartbeat_loop())
-            await self._send_subscriptions()
-
+            watchdog = asyncio.create_task(self._watch_delivery(ws))
             try:
+                await self._send_subscriptions()
                 async for message in ws:
+                    if self.guard.recycling:
+                        break
                     await self._handle_message(message)
             except ConnectionClosed as exc:
                 logger.warning("WebSocket closed: code=%s reason=%s", exc.code, exc.reason)
             finally:
-                if self._hb_task:
-                    self._hb_task.cancel()
+                watchdog.cancel()
+                self._hb_task.cancel()
+                await asyncio.gather(watchdog, self._hb_task, return_exceptions=True)
                 self._ws = None
+
+    async def _watch_delivery(self, ws):
+        while self._running and self._ws is ws:
+            await asyncio.sleep(1)
+            if self._ws is ws and self.guard.should_recycle():
+                logger.warning("No timely index delivery for 20s. Reconnecting feed.")
+                await ws.close(code=1012, reason="stalled index delivery")
+                return
 
     async def _heartbeat_loop(self):
         """
@@ -542,6 +566,8 @@ class MarketFeed:
             tick = _parse_binary_tick(message)
             if tick is None:
                 return
+            if tick.token in self._spots:
+                self.guard.observe(tick)
             for handler in self._async_handlers:
                 try:
                     await handler(tick)

@@ -247,7 +247,13 @@ async def health():
         subs = market_feed.subscription_count
     except Exception:
         subs = 0
-    status = "ok" if (redis_ok and feed_up and session_valid) else "degraded"
+    delivery = market_feed.guard.status()
+    publisher = market_manager.publisher.status()
+    recovery = market_manager.recovery
+    ready = (redis_ok and feed_up and session_valid and not delivery["stale"]
+             and publisher["running"] and not publisher["degraded"]
+             and not any(v.get("error") for v in recovery.values()))
+    status = "ok" if ready else "degraded"
     # Free space on the drive the backend runs from: a full disk stops Postgres
     # (the ticks table grows ~1 GB a trading day). Reported, never fatal.
     from app.services.market_data.tick_retention import free_disk_gb
@@ -279,10 +285,11 @@ async def health():
         "session_valid":   session_valid,
         "subscriptions":   subs,
         "sent_nfo": market_feed.sent_nfo(),
+        "delivery": delivery, "publisher": publisher, "minute_recovery": recovery,
         "writer": {**tick_writer.diagnostics(),
                    "quote_rejections": market_manager.cache_rejections,
                    "future_quotes": market_manager.future_quotes,
-                   "quote_failures": market_manager.cache_failures},
+                   "quote_failures": market_manager.cache_failures + publisher["failed"]},
         "disk_free_gb":    disk_free,
         "low_disk":        low_disk,
         "readiness":       readiness,

@@ -26,6 +26,7 @@ from app.services.cache.redis_client import redis_cache
 from app.runtime.context import trading_day
 from app.services.market_data.feed import market_feed, TickData
 from app.services.market_data.tick_writer import tick_writer
+from app.services.market_data.tick_publisher import TickPublisher
 
 from app.services.market_data.prev_session import SESSION_OPEN, SESSION_CLOSE
 from app.services.market_data.timestamps import IST, try_normalize_candle_timestamp
@@ -119,8 +120,102 @@ async def fill_ohlc_gaps(candles: list[dict], exchange: str) -> int:
         return 0
 
 
+async def _read_session_rows(token, start, end):
+    from app.db.models.ohlc import OHLC
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(select(OHLC).where(
+            OHLC.token == token, OHLC.interval == "ONE_MINUTE",
+            OHLC.timestamp >= start.astimezone(timezone.utc),
+            OHLC.timestamp <= end.astimezone(timezone.utc)))
+        rows = {}
+        for row in result.scalars():
+            stamp = row.timestamp
+            if stamp.tzinfo is None:  # SQLite test stores UTC without an offset
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            t = stamp.astimezone(IST)
+            rows[t] = dict(token=token, symbol=row.symbol, interval=row.interval,
+                           timestamp=t.isoformat(), open=row.open, high=row.high,
+                           low=row.low, close=row.close, volume=row.volume or 0)
+        return rows
+
+
+async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_size=1, expected=None):
+    """Recover closed session holes. Never interpolate, replace a bar or emit a tick."""
+    if exchange == "NSE" and token in INDEX_HISTORICAL_TOKENS:
+        history_token = INDEX_HISTORICAL_TOKENS[token]
+    elif exchange == "NFO" and symbol.endswith("FUT") and isinstance(lot_size, int) and lot_size > 1:
+        history_token = token
+    else:
+        raise ValueError("Unverified instrument or lot size")
+    local = now.astimezone(IST)
+    start = datetime.combine(local.date(), SESSION_OPEN, IST)
+    end = min(local.replace(second=0, microsecond=0) - timedelta(minutes=2),
+              datetime.combine(local.date(), SESSION_CLOSE, IST) - timedelta(minutes=1))
+    if local.weekday() >= 5 or end < start:
+        return 0
+    db = await _read_session_rows(token, start, end)
+    if not db:
+        if expected:
+            raise ValueError("No live session anchor")
+        return 0
+    # Require a later persisted bar during trading. A disconnected feed must
+    # never turn into a synthetic stream driven by history alone.
+    if local.time() < SESSION_CLOSE:
+        end = min(end, max(db))
+    slots = {start + timedelta(minutes=i) for i in range((end - start).seconds // 60 + 1)}
+    if any(row["symbol"] != symbol for row in db.values()):
+        raise ValueError("Mismatched session symbol")
+    missing = slots - db.keys()
+    if expected is not None and missing != expected:
+        raise ValueError("Session gaps changed")
+    cached = await redis_cache.get_candles(token, "ONE_MINUTE", 500)
+    cache_times = {try_normalize_candle_timestamp(c.get("timestamp")) for c in cached}
+    if missing:
+        candles = await angel_client.get_candle_data(
+            exchange=exchange, symbol_token=history_token, interval="ONE_MINUTE",
+            from_date=min(missing).strftime("%Y-%m-%d %H:%M"),
+            to_date=max(missing).strftime("%Y-%m-%d %H:%M"))
+        verified = {}
+        for row in candles:
+            if not isinstance(row, (list, tuple)) or len(row) < 6:
+                raise ValueError("Malformed broker candle")
+            stamp = datetime.fromisoformat(str(row[0]))
+            if stamp.tzinfo is None:
+                raise ValueError("Ambiguous broker time")
+            t = stamp.astimezone(IST)
+            if t not in missing:
+                continue
+            bar = dict(token=token, symbol=symbol, interval="ONE_MINUTE",
+                       timestamp=t.isoformat(), open=row[1], high=row[2],
+                       low=row[3], close=row[4], volume=row[5])
+            if (t in verified or not _valid_bar(bar)
+                    or not all(isinstance(v, (float, int)) and not isinstance(v, bool) for v in row[1:6])
+                    or not float(row[5]).is_integer()):
+                raise ValueError("Duplicate or invalid broker candle")
+            if exchange == "NFO":
+                bar["volume"] = int(float(row[5])) * lot_size
+            verified[t] = bar
+        if missing != verified.keys():
+            raise ValueError("Incomplete broker response")
+        if not await fill_ohlc_gaps(list(verified.values()), exchange):
+            raise RuntimeError("Candle insertion failed")
+        db = await _read_session_rows(token, start, end)
+    absent = slots - cache_times
+    if slots - db.keys() or any(not _valid_bar(db[t]) for t in absent):
+        raise RuntimeError("Unverified candle after database readback")
+    if absent:
+        await redis_cache.merge_history(token, [db[t] for t in sorted(absent)])
+        check = await redis_cache.get_candles(token, "ONE_MINUTE", 500)
+        if slots - {try_normalize_candle_timestamp(c.get("timestamp")) for c in check}:
+            raise RuntimeError("Cache recovery incomplete")
+    return len(missing | absent)
+
+
 class MarketManager:
     def __init__(self):
+        self.publisher = TickPublisher(redis_cache)
+        self._repair_task = None
+        self.recovery = {}
         self._published = {}
         self.cache_rejections = 0
         self.cache_failures = 0
@@ -232,8 +327,11 @@ class MarketManager:
         logger.info("Subscribed India VIX token %s", settings.VIX_TOKEN)
 
         # 9. Start WebSocket feed
+        self.publisher.start()
         await market_feed.start()
         self._watch_task = asyncio.create_task(self._follow_spot())
+        anchors = spot_tokens + [(token, symbol, "NFO") for token, symbol, _ in fut_tokens]
+        self._repair_task = asyncio.create_task(self._repair_minutes(anchors))
 
         logger.info("=== MarketManager startup complete ===")
 
@@ -245,7 +343,33 @@ class MarketManager:
         except Exception as exc:                 # never takes the app down
             logger.warning("Background option history seed failed: %s", exc)
 
+    async def _repair_minutes(self, anchors):
+        while True:
+            await asyncio.sleep(60)
+            now = datetime.now(IST)
+            until = datetime.combine(now.date(), SESSION_CLOSE, IST) + timedelta(minutes=5)
+            if now.weekday() >= 5 or now.time() < SESSION_OPEN or now > until:
+                continue
+            for token, symbol, exchange in anchors:
+                status = self.recovery.setdefault(symbol, {"recovered": 0})
+                status["checked"] = now.isoformat()
+                try:
+                    lot = await self._lot_size(token) if exchange == "NFO" else 1
+                    count = await recover_session_minutes(token, symbol, now,
+                                                          exchange=exchange, lot_size=lot)
+                    status["recovered"] += count
+                    status.pop("error", None)
+                    if count:
+                        logger.info("Confirmed %d recovered minutes for %s", count, symbol)
+                except Exception as exc:
+                    status["error"] = type(exc).__name__
+                    logger.warning("Minute recovery deferred for %s (%s)", symbol, type(exc).__name__)
+
     async def shutdown(self):
+        if self._repair_task:
+            self._repair_task.cancel()
+            await asyncio.gather(self._repair_task, return_exceptions=True)
+            self._repair_task = None
         if self._watch_task:
             self._watch_task.cancel()
             await asyncio.gather(self._watch_task, return_exceptions=True)
@@ -254,6 +378,7 @@ class MarketManager:
         if task is not None and not task.done():
             task.cancel()
         await market_feed.stop()
+        await self.publisher.stop()
         await tick_writer.stop()
         # No logout here: the session stays cached in Redis so the next start can
         # reuse it (resume_or_login) instead of logging in again. It expires on its
@@ -293,6 +418,14 @@ class MarketManager:
             "exchange_ts":  tick.exchange_ts,
             "ts":           tick.received_at.isoformat(),
         }
+
+        if self.publisher.task is not None:
+            # A single ordered Redis worker owns all network I/O. Socket processing
+            # and raw evidence must not wait for the previous snapshot's ACK.
+            self.publisher.submit(tick_dict)
+            self._published[tick.token] = (tick.received_at, tick.exchange_ts or exchanged)
+            await tick_writer.push(tick)
+            return
 
         try:
             # Cache LTP and full tick

@@ -71,8 +71,11 @@ class CandleBuilder:
             if now > c["bucket_start"]:
                 # Minute rolled — emit completed candle
                 completed = self._finish(c)
-                # Start fresh candle; its volume counts from this candle's last cumulative
-                self._candles[token] = self._new_candle(tick, now, base=c["_cum"])
+                # A cumulative delta across a delivery hole is not one minute's volume.
+                # Use the same baseline as a mid-session startup after a gap.
+                adjacent = (now - c["bucket_start"]).total_seconds() == CANDLE_INTERVAL
+                base = c["_cum"] if adjacent else None
+                self._candles[token] = self._new_candle(tick, now, base=base)
             else:
                 # Update running candle
                 c["high"]   = max(c["high"],  tick.ltp)
