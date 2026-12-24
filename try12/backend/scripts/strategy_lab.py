@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / "lab_data"
 LOG = ROOT / "logs"
 lock = threading.Lock()
-app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="TradeMatrix | Strategy Lab", docs_url=None, redoc_url=None, openapi_url=None)
 app.add_middleware(
     TrustedHostMiddleware, allowed_hosts=["localhost", "127.0.0.1", "testserver"]
 )

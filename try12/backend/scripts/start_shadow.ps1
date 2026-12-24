@@ -7,7 +7,7 @@ function Test-ShadowWorker {
         return ($status.account -eq "momentum-shadow")
     } catch { return $false }
 }
-if (Test-ShadowWorker) { Write-Host "Momentum shadow already running at $url"; return }
+if (Test-ShadowWorker) { Write-Host "TradeMatrix Momentum shadow already running at $url"; return }
 $logs = Join-Path $backend "logs"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -17,7 +17,7 @@ $worker = Start-Process -FilePath python -ArgumentList @("-X","utf8","-u","-m","
     -RedirectStandardOutput (Join-Path $logs "shadow-$stamp.out.log") -RedirectStandardError $errLog
 for ($attempt = 0; $attempt -lt 30; $attempt++) {
     if ($worker.HasExited) { throw "Shadow exited. Check $errLog" }
-    if (Test-ShadowWorker) { Write-Host "Momentum shadow running at $url"; return }
+    if (Test-ShadowWorker) { Write-Host "TradeMatrix Momentum shadow running at $url"; return }
     Start-Sleep -Seconds 1
 }
 throw "Shadow startup timed out. Check $errLog"

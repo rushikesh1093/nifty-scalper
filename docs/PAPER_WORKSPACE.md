@@ -1,4 +1,4 @@
-# Paper workspace
+# TradeMatrix Paper Workspace
 
 From the project root in PowerShell, run `.\start.ps1` and open [Workspace](http://127.0.0.1:3000/workspace). The same command resumes automatic recovery after maintenance. Run it before 08:55 IST for the scheduled checks. Keep Windows awake and connected until the reports finish. Closing the browser leaves workers running.
 

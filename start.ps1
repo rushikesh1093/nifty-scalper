@@ -1,4 +1,4 @@
-# Single entry point for the local paper workspace.
+# Start the local TradeMatrix paper workspace.
 param([switch]$PauseRecovery, [switch]$StatusOnly)
 $ErrorActionPreference = 'Stop'
 $backend = Join-Path $PSScriptRoot 'try12/backend'
@@ -66,7 +66,7 @@ $snapshot.services.PSObject.Properties | ForEach-Object {
     [PSCustomObject]@{ Component=$_.Name; State=$_.Value.status; Process=$_.Value.pid }
 } | Format-Table -AutoSize
 if ($snapshot.paused) { Write-Warning 'Automatic recovery is paused.' }
-if ($snapshot.services.Dashboard.status -eq 'Ready') { Write-Host 'Open http://127.0.0.1:3000/workspace' }
+if ($snapshot.services.Dashboard.status -eq 'Ready') { Write-Host 'Open TradeMatrix at http://127.0.0.1:3000/workspace' }
 if ($snapshot.services.PSObject.Properties | Where-Object { $_.Value.status -ne 'Ready' }) {
     Write-Warning 'Review component warnings before relying on the forward test.'
 }

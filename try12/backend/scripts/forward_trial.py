@@ -338,7 +338,7 @@ async def lifespan(app):
             await engine.dispose()
 
 
-app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="TradeMatrix | Forward test", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 @app.get("/status")

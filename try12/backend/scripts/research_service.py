@@ -17,7 +17,7 @@ from scripts import strategy_lab as lab
 
 ROOT = Path(__file__).resolve().parents[1]
 jobs = threading.Lock()
-research = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+research = FastAPI(title="TradeMatrix | Research", docs_url=None, redoc_url=None, openapi_url=None)
 research.add_middleware(
     TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "testserver"]
 )
@@ -65,7 +65,7 @@ async def lifespan(app):
         yield
 
 
-control = FastAPI(lifespan=lifespan)
+control = FastAPI(title="TradeMatrix | Research control", lifespan=lifespan)
 services = {8020: observer.app, 8021: research, 8023: intelligence.app}
 
 

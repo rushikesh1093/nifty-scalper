@@ -1,4 +1,4 @@
-# Trading Intelligence Centre
+# TradeMatrix Trading Intelligence Centre
 
 Open [the local dashboard](http://127.0.0.1:8023/). The project launcher resumes the Centre after its private database has been initialized. To start just the Centre from the backend directory, run `./scripts/start_intelligence.ps1`. It checks for an existing instance first. Keep the project and computer running during market hours.
 

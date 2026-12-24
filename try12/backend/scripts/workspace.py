@@ -56,7 +56,7 @@ def dependencies():
 
 def valid(p, d):
     if p == 3000:
-        return "<title>Nifty Scalper</title>" in d
+        return "<title>TradeMatrix</title>" in d
     if not isinstance(d, dict):
         return False
     if p == 8000:

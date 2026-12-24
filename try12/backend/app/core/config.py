@@ -6,7 +6,7 @@ from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
     # App
-    APP_NAME: str = "Nifty Scalper"
+    APP_NAME: str = "TradeMatrix"
     DEBUG: bool = False
     ENVIRONMENT: str = "development"
 

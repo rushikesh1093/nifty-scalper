@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Start the nifty-scalper backend before the 09:15 IST open (for Task Scheduler).
+    Start the TradeMatrix backend before the 09:15 IST open (for Task Scheduler).
 
 .DESCRIPTION
     Starts uvicorn (app.main:app) from the backend folder in the background, unless
@@ -39,7 +39,7 @@ function Test-Port([string]$h, [int]$p) {
 }
 
 $ist = [TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow, "India Standard Time")
-Write-Host ("[{0:yyyy-MM-dd HH:mm} IST] nifty-scalper backend start ({1})" -f $ist, $backend)
+Write-Host ("[{0:yyyy-MM-dd HH:mm} IST] TradeMatrix backend start ({1})" -f $ist, $backend)
 if ($ist.DayOfWeek -ne "Saturday" -and $ist.DayOfWeek -ne "Sunday" -and $ist.TimeOfDay -ge [TimeSpan]"09:15:00" -and $ist.TimeOfDay -lt [TimeSpan]"15:30:00") {
     Write-Warning "Starting after 09:15 IST: today's candles before now are missing and the 09:15-10:00 / ORB windows may be lost."
 }
@@ -47,7 +47,7 @@ if ($ist.DayOfWeek -ne "Saturday" -and $ist.DayOfWeek -ne "Sunday" -and $ist.Tim
 if (Test-Port $BindHost $Port) {
     $health = Invoke-RestMethod -Uri "http://${BindHost}:$Port/health" -TimeoutSec 5
     if ($null -eq $health.feed_connected -or $null -eq $health.readiness) {
-        throw "Port $Port is occupied by a service without the Nifty Scalper health response."
+        throw "Port $Port is occupied by a service without the TradeMatrix health response."
     }
     Write-Host "Backend is already running on port $Port (health $($health.status))."
     exit 0

@@ -1,4 +1,4 @@
-# Paper monitor
+# TradeMatrix Paper Monitor
 
 Open [Overview](http://127.0.0.1:8020/) to compare the two paper accounts from the trial start time. The monitor reads the current service on port 8000 and the trial on 8018. It cannot submit orders, change stops, resume a halted account or restart either worker.
 

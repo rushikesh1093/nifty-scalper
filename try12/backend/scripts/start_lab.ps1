@@ -7,7 +7,7 @@ function Test-StrategyLab {
         return $status.service -eq 'strategy-lab'
     } catch { return $false }
 }
-if (Test-StrategyLab) { Write-Host "Strategy Lab already running at $url"; return }
+if (Test-StrategyLab) { Write-Host "TradeMatrix Strategy Lab already running at $url"; return }
 $logs = Join-Path $backend "logs"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -17,7 +17,7 @@ $worker = Start-Process -FilePath python -ArgumentList @("-X","utf8","-u","-m","
     -RedirectStandardOutput (Join-Path $logs "lab-$stamp.out.log") -RedirectStandardError $errLog
 for ($attempt = 0; $attempt -lt 30; $attempt++) {
     if ($worker.HasExited) { throw "Strategy Lab exited. Check $errLog" }
-    if (Test-StrategyLab) { Write-Host "Strategy Lab running at $url"; return }
+    if (Test-StrategyLab) { Write-Host "TradeMatrix Strategy Lab running at $url"; return }
     Start-Sleep -Seconds 1
 }
 throw "Strategy Lab startup timed out. Check $errLog"

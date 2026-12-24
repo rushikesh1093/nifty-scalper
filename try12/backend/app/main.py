@@ -1,5 +1,5 @@
 """
-Nifty Scalper — FastAPI application entry point.
+TradeMatrix — FastAPI application entry point.
 """
 import logging
 from contextlib import asynccontextmanager
@@ -182,7 +182,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=settings.APP_NAME,
-    description="Automated Nifty options scalping system",
+    description="TradeMatrix market data, research and options trading API",
     version="1.0.0",
     lifespan=lifespan,
     docs_url="/docs",

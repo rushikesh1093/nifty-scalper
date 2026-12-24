@@ -28,7 +28,7 @@ export function DownloadPdfButton() {
       url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `trades_${new Date().toISOString().slice(0, 10)}_${mode.toLowerCase()}_${days}d.pdf`;
+      a.download = `tradematrix_trades_${new Date().toISOString().slice(0, 10)}_${mode.toLowerCase()}_${days}d.pdf`;
       document.body.appendChild(a);
       a.click();
       a.remove();
