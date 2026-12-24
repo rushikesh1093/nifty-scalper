@@ -21,6 +21,10 @@ td,th{padding:10px;border-bottom:1px solid #31434e}th{font-weight:500;font-size:
 <section><strong id="stallState">Waiting for comparison data</strong>
 <p>After +2R, watch for 15 minutes without a new closing high, an adverse five-minute NIFTY candle and a falling premium. The comparison uses a recorded bid and never changes a paper exit. Times in IST. Difference is experimental net minus actual net.</p>
 <table><thead><tr><th>Entry / option</th><th>State</th><th>Missing min</th><th>Signal</th><th>Experimental exit / net</th><th>Actual exit / net</th><th>Difference</th></tr></thead><tbody id="stallRows"></tbody></table></section>
+<h2>EMA RSI · 0.50 absolute delta comparison</h2>
+<section><strong id="emaCount"></strong>
+<p>Same expiry and side. Both asks are selection snapshots. Only the current strike goes through paper execution. The comparison has no independent sizing or fill.</p>
+<table><thead><tr><th>Entry (IST)</th><th>Expiry / side</th><th>Current strike / |Δ| / ask</th><th>Paper fill</th><th>Closest strike / |Δ| / ask</th><th>Result</th></tr></thead><tbody id="emaRows"></tbody></table></section>
 <h2>Momentum Burst fallback</h2>
 <section><strong id="stats"></strong><div id="skip"></div>
 <p>After normal selection and any eligible sizing retry fail the risk limit, check one strike in the money and two or three strikes out of the money. Keep the same expiry and risk limits.</p></section>
@@ -40,6 +44,11 @@ el('period').textContent='Since '+stamp(d.since)+' IST / Updated '+stamp(d.updat
 el('books').replaceChildren();el('recent').replaceChildren();
 for(const [label,b] of [['Shadow',d.shadow],['Original',d.current]])row('books',[label,b.entries,b.open,...[b.gross,b.brokerage,b.charges,b.net,b.drawdown].map(money)]);
 const m=d.momentum;
+const ema=m.ema_delta_comparison;
+el('emaRows').replaceChildren();
+el('emaCount').textContent=ema?ema.recorded+' recorded · '+ema.different+' different strikes':'Comparison unavailable';
+const quote=q=>q?[q.strike,q.delta==null?'—':Math.abs(q.delta).toFixed(4),money(q.ask)].join(' / '):'—';
+for(const r of ema?.recent||[])row('emaRows',[stamp(r.entry_time),r.expiry?r.expiry+' '+r.side:'—',quote(r.current),money(r.actual_fill),quote(r.alternative),r.state]);
 const obs=d.afternoon_comparison;
 el('stallRows').replaceChildren();
 el('stallState').textContent=obs?.error||(obs?.updated?'Last check '+stamp(obs.updated)+(obs.recent.length?'':' · No regular entries yet'):'Comparison unavailable');

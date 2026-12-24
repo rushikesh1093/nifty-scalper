@@ -1,12 +1,14 @@
 """Local paper worker. Start separately with python -m scripts.momentum_shadow."""
 
 import asyncio
+import json
+import logging
 import math
 import socket
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import replace
-from datetime import date
+from datetime import date, timezone
 from pathlib import Path
 
 import uvicorn
@@ -27,6 +29,8 @@ from scripts import shadow_stall
 
 BOOK = Path(__file__).resolve().parents[1] / "shadow_data" / "momentum.sqlite3"
 MOM = "MOMENTUM_BURST"
+EMA = "EMA_RSI_PULLBACK_15M"
+DELTA_KEY = "ema_delta_050_v1"
 PM = "AFTERNOON_CONTINUATION"
 TRAIL_LABEL = "PM_RETRY_2R"
 extra_expiry: ContextVar[date | None] = ContextVar("extra_expiry", default=None)
@@ -81,7 +85,40 @@ def retry_levels(pos):
     return (risk, round(entry + 2 * risk, 2)) if risk > 0 else None
 
 
+def delta_comparison(selected, ranked):
+    """Observe selector quotes only. Keep the existing rank as the tie breaker."""
+    def snapshot(c):
+        return dict(token=c.token, strike=c.strike, delta=c.delta_est,
+                    bid=c.bid, ask=c.ask, age_s=c.tick_age_s, ltp=c.ltp)
+
+    eligible = [
+        c for c in ranked
+        if c.expiry == selected.expiry and c.option_type == selected.option_type
+        and c.delta_est is not None and 0 < abs(c.delta_est) <= 1
+    ]
+    if not eligible:
+        return {"state": "unavailable"}
+    best = min(eligible, key=lambda c: abs(abs(c.delta_est) - 0.50))
+    return dict(state="same" if best.token == selected.token else "different",
+                expiry=selected.expiry.isoformat(), side=selected.option_type,
+                current=snapshot(selected), alternative=snapshot(best))
+
+
 class ShadowEngine(trial.TrialEngine):
+    async def _save_signal(self, signal, status, selected=None, **kwargs):
+        # At this point sizing and the final quote check have already chosen
+        # the actual position. Only annotate a copy for the signal ledger.
+        if (status == pe.SignalStatus.SELECTED and selected is not None
+                and signal.strategy_name == EMA and signal.underlying == "NIFTY"):
+            try:
+                observation = delta_comparison(selected, kwargs["selection"].ranked)
+                json.dumps(observation, allow_nan=False)
+                signal = replace(signal, indicators={**(signal.indicators or {}),
+                                                      DELTA_KEY: observation})
+            except Exception:
+                logging.getLogger(__name__).exception("Skipped Shadow EMA delta observation")
+        return await super()._save_signal(signal, status, selected=selected, **kwargs)
+
     async def _check_plan(self, pos, plan, ltp, tick):
         # Normal exits have priority. A closed row cannot be updated below.
         await super()._check_plan(pos, plan, ltp, tick)
@@ -182,18 +219,33 @@ class ShadowEngine(trial.TrialEngine):
 async def audit(db):
     signals = (
         await db.scalars(
-            select(StrategySignal).where(StrategySignal.strategy_name == MOM)
+            select(StrategySignal).where(StrategySignal.strategy_name.in_([MOM, EMA]))
         )
     ).all()
     positions = (
         await db.scalars(select(PaperPosition).order_by(PaperPosition.id.desc()))
     ).all()
-    attempts = [s for s in signals if (s.indicators or {}).get("momentum_fallback")]
+    attempts = [s for s in signals if s.strategy_name == MOM and (s.indicators or {}).get("momentum_fallback")]
+    observations = {
+        s.id: s.indicators[DELTA_KEY] for s in signals
+        if s.strategy_name == EMA and DELTA_KEY in (s.indicators or {})
+    }
+    comparisons = [
+        dict(position_id=p.id, entry_time=p.entry_time.replace(tzinfo=timezone.utc)
+             if p.entry_time.tzinfo is None else p.entry_time, actual_fill=p.actual_entry,
+             **observations[p.signal_id])
+        for p in positions if p.strategy_name == EMA and p.signal_id in observations
+    ]
     extra = [
         p for p in positions if (p.entry_indicators or {}).get("momentum_fallback")
     ]
     return {
         "attempts": len(attempts),
+        "ema_delta_comparison": {
+            "recorded": len(comparisons),
+            "different": sum(r["state"] == "different" for r in comparisons),
+            "recent": comparisons[:20],
+        },
         "afternoon_retry_trail": {
             "policy": TRAIL_LABEL, "activate_r": 2, "distance_r": 1,
             "open": [
