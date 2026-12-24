@@ -193,6 +193,8 @@ async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_siz
     requested = missing | compare
     if status is not None:
         status["missing"] = len(missing)
+        status["comparison_only"] = bool(compare and not missing and not (slots - cache_times))
+        status["unconfirmed"] = len(compare)
     if requested:
         candles = await angel_client.get_candle_data(
             exchange=exchange, symbol_token=history_token, interval="ONE_MINUTE",
@@ -416,6 +418,7 @@ class MarketManager:
             status.clear()
             status.update(day=now.date().isoformat(), symbol=symbol, recovered=0)
         status["checked"] = now.isoformat()
+        status["comparison_only"] = False
         lot = await self._lot_size(token) if exchange == "NFO" else 1
         suspect = self.audit.suspect.setdefault(token, set())
         suspect.intersection_update({t for t in suspect if t.date() == now.date()})
@@ -446,13 +449,19 @@ class MarketManager:
             if now.weekday() >= 5 or now.time() < SESSION_OPEN or now > until:
                 continue
             for token, symbol, exchange in anchors:
-                status = self.recovery.setdefault(symbol, {"recovered": 0})
+                # Publish one completed check. Do not mix the previous HTTP
+                # failure with the next check's partially updated fields.
+                status = dict(self.recovery.get(symbol, {"recovered": 0}))
+                status.pop("http_status", None)
                 status["checked"] = now.isoformat()
                 try:
                     await self._repair_one(token, symbol, exchange, now, status)
                 except Exception as exc:
                     status["error"] = type(exc).__name__
+                    if isinstance(exc, httpx.HTTPStatusError):
+                        status["http_status"] = exc.response.status_code
                     logger.warning("Minute recovery deferred for %s (%s)", symbol, type(exc).__name__)
+                self.recovery[symbol] = status
 
     async def shutdown(self):
         if self._option_repair_task:
@@ -550,6 +559,10 @@ class MarketManager:
                 now = datetime.now(IST)
                 if (now.weekday() < 5 and now.hour >= 9 and now.time() < SESSION_CLOSE
                         and market_feed.is_connected):
+                    try:
+                        await self.audit.check_vix(settings.VIX_TOKEN, redis_cache, market_feed)
+                    except Exception as exc:
+                        logger.warning("VIX refresh failed (%s)", type(exc).__name__)
                     await self._refresh_watchlist(now)
                     await self.audit.check_quotes(self._watch_tokens, redis_cache, market_feed)
             except Exception:

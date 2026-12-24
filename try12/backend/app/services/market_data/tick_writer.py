@@ -26,6 +26,12 @@ FLUSH_INTERVAL = 1.0   # Or flush every 1 second, whichever comes first
 CANDLE_INTERVAL = 60   # 1-minute candles (seconds)
 
 
+def batch_delay(tick):
+    # Leave time for commit and cache publication ahead of the :02 decision.
+    # Never synthesize a close before the first valid tick in a new minute.
+    return min(FLUSH_INTERVAL, 0.1) if tick.received_at.second < 2 else FLUSH_INTERVAL
+
+
 class CandleBuilder:
     """
     In-memory rolling 1-minute OHLC candle builder per token.
@@ -178,13 +184,16 @@ class TickWriter:
                     self._pending.append(await asyncio.wait_for(self._queue.get(), FLUSH_INTERVAL))
                 except asyncio.TimeoutError:
                     continue
-                deadline = asyncio.get_running_loop().time() + FLUSH_INTERVAL
+                deadline = asyncio.get_running_loop().time() + batch_delay(self._pending[0])
                 while self._running and len(self._pending) < BATCH_SIZE:
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0:
                         break
                     try:
-                        self._pending.append(await asyncio.wait_for(self._queue.get(), remaining))
+                        incoming = await asyncio.wait_for(self._queue.get(), remaining)
+                        self._pending.append(incoming)
+                        if incoming.received_at.second < 2:
+                            deadline = min(deadline, asyncio.get_running_loop().time() + batch_delay(incoming))
                     except asyncio.TimeoutError:
                         break
             await self._persist_pending()

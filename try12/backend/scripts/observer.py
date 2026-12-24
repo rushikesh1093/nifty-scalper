@@ -171,6 +171,8 @@ def health_checks(parts, now):
         or not health.get("feed_connected")
     ):
         issues.append("Check broker session, feed and Redis")
+    if health.get("history_status") == "degraded":
+        issues.append("Historical candle verification unavailable")
     if health and health.get("low_disk"):
         issues.append("Low disk space")
     if health and (health.get("subscriptions") or 0) < 173:
@@ -374,7 +376,7 @@ async def collect(app, client, cache, engine, now):
                     try:
                         tick = await cache.get("tick:" + t["token"])
                         age = fills.tick_age_seconds(
-                            json.loads(tick) if tick else None, now
+                            json.loads(tick) if tick else None, datetime.now(IST)
                         )
                     except (redis.RedisError, ValueError, TimeoutError):
                         age = None

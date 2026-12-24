@@ -250,3 +250,48 @@ def test_full_day_and_http(root, monkeypatch):
 def test_weekend(root):
     now = AT - timedelta(days=2)
     assert not c.build(root, parts(now), {}, cap(now), now, now)["reports"]
+
+
+def test_cycle_stale_respects_recorded_entry_cutoff():
+    now = AT.replace(hour=15, minute=12)
+    book = ledger(now, False)
+    book["profile"].update(square_off_time="15:15", entry_cutoff_buffer_min=10)
+    book["cycle"] = now.replace(minute=4, second=2).isoformat()
+    assert c.cycle_stale(book, now)
+    book["gates"] = [dict(stage="CYCLE", code="AFTER_ENTRY_CUTOFF", count=1)]
+    assert not c.cycle_stale(book, now)
+    book["profile"]["entry_cutoff_buffer_min"] = 1
+    assert c.cycle_stale(book, now)
+    book["profile"]["entry_cutoff_buffer_min"] = 10
+    for last in (None, now.replace(minute=1), now - timedelta(days=1), now + timedelta(seconds=5)):
+        book["cycle"] = last.isoformat() if last else None
+        assert c.cycle_stale(book, now)
+
+
+def test_cutoff_preserves_heartbeat_and_square_off_checks():
+    now = AT.replace(hour=15, minute=16)
+    inputs = parts(now)
+    inputs["trial"]["updated"] = (now - timedelta(seconds=90)).isoformat()
+    book = ledger(now, False)
+    book["profile"].update(square_off_time="15:15", entry_cutoff_buffer_min=10)
+    book.update(cycle=now.replace(minute=4).isoformat(),
+                gates=[dict(stage="CYCLE", code="AFTER_ENTRY_CUTOFF", count=1)],
+                positions=[dict(open=True, token="123")])
+    issues = c.health(inputs, {"Improved": book}, cap(now), now)
+    assert "Improved cycle stale" not in issues
+    assert "Improved still open after square-off" in issues
+    assert any("trial heartbeat" in msg for msg in issues)
+
+
+@pytest.mark.parametrize("minute,expected", [(25, True), (26, False), (29, False)])
+def test_waiting_worker_matches_signal_window(minute, expected):
+    now = AT.replace(hour=15, minute=minute, second=30)
+    inputs = parts(now)
+    inputs["trial"]["state"] = "Waiting for weekday session"
+    inputs["shadow"]["state"] = "Waiting for weekday session"
+    inputs["shadow"]["updated"] = (now - timedelta(seconds=90)).isoformat()
+    issues = c.health(inputs, {}, dict(cap(now), fresh=167), now)
+    for name in ("trial", "shadow"):
+        assert (name + " not monitoring during session" in issues) is expected
+    assert "shadow heartbeat stale or missing" in issues
+    assert any("Incomplete fresh" in msg for msg in issues)

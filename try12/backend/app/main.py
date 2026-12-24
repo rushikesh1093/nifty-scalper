@@ -251,8 +251,12 @@ async def health():
     publisher = market_manager.publisher.status()
     recovery = market_manager.recovery
     ready = (redis_ok and feed_up and session_valid and not delivery["stale"]
-             and publisher["running"] and not publisher["degraded"]
-             and not any(v.get("error") for v in recovery.values()))
+             and publisher["running"] and not publisher["degraded"])
+    # A comparison-only HTTP failure is not a live socket outage. Keep
+    # missing bars and unknown recovery failures fail-closed.
+    history_errors = [v for v in recovery.values() if v.get("error")]
+    from app.services.market_data.delivery_audit import blocks_live_feed
+    ready = ready and not blocks_live_feed(recovery)
     status = "ok" if ready else "degraded"
     # Free space on the drive the backend runs from: a full disk stops Postgres
     # (the ticks table grows ~1 GB a trading day). Reported, never fatal.
@@ -280,6 +284,7 @@ async def health():
         readiness = {}
     return {
         "status":          status,
+        "history_status": "degraded" if history_errors else "ok",
         "redis":           "ok" if redis_ok else "down",
         "feed_connected":  feed_up,
         "session_valid":   session_valid,

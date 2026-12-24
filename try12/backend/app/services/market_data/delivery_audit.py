@@ -22,11 +22,22 @@ def fresh_quote(row, now):
         return False
 
 
+def blocks_live_feed(recovery):
+    """Only a known comparison-only HTTP error may be isolated from live health."""
+    return any(v.get("error") and (
+        v["error"] != "HTTPStatusError" or v.get("missing") != 0
+        or v.get("comparison_only") is not True
+        or v.get("http_status") not in (408, 429, 500, 502, 503, 504)
+    ) for v in recovery.values())
+
+
 class DeliveryAudit:
     def __init__(self):
         self.failed_since = {}
         self.sent_at = {}
         self.retries = 0
+        self.vix = {}
+        self.vix_sent = None
         self.quotes = {}
         self.suspect = {}
         self.options = {}
@@ -45,6 +56,27 @@ class DeliveryAudit:
             if SESSION_OPEN <= stamp.time() < SESSION_CLOSE:
                 self.suspect.setdefault(token, set()).add(stamp.replace(second=0, microsecond=0))
 
+    async def check_vix(self, token, cache, feed, now=None):
+        """Refresh the index subscription before expiry. Never manufacture a tick."""
+        tick = await cache.get_tick(token)
+        now = now or datetime.now(IST)
+        if now.weekday() >= 5 or not SESSION_OPEN <= now.time() < SESSION_CLOSE:
+            return
+        try:
+            age = tick_age_seconds(tick, now)
+            price = float((tick or {}).get("ltp") or 0)
+        except (AttributeError, ValueError, TypeError, OverflowError):
+            age, price = None, 0
+        valid = age is not None and math.isfinite(price) and price > 0
+        self.vix = dict(at=now.isoformat(), age_s=age, fresh=valid and age <= STALE_SECONDS)
+        if valid and age < max(1, STALE_SECONDS - 20):
+            return
+        if feed.guard.stale or (self.vix_sent and now - self.vix_sent < timedelta(seconds=60)):
+            return
+        await feed.send_subscribe("NSE", [token])
+        self.vix_sent = now
+        self.vix["resent"] = True
+
     async def check_quotes(self, tokens, cache, feed, now=None):
         fixed = now
         now = fixed or datetime.now(IST)
@@ -59,9 +91,13 @@ class DeliveryAudit:
         if now.time() >= SESSION_CLOSE:
             return
         missing = {t for t in tokens if not fresh_quote(values.get(t), now)}
+        # A valid book approaching expiry can be renewed before the first
+        # stale sample. Spreads never count as delivery failures.
+        aging = {t for t in set(tokens) - missing
+                 if tick_age_seconds(values[t], now) >= max(1, STALE_SECONDS - 20)}
         self.failed_since = {t: self.failed_since.get(t, now) for t in missing}
-        due = sorted(t for t in missing
-                     if now - self.failed_since[t] >= timedelta(seconds=30)
+        due = sorted(t for t in missing | aging
+                     if (t in aging or now - self.failed_since[t] >= timedelta(seconds=30))
                      and (t not in self.sent_at or now - self.sent_at[t] >= timedelta(minutes=3)))
         self.quotes = dict(at=now.isoformat(), expected=len(tokens), fresh=len(tokens)-len(missing),
                            missing=sorted(missing), retries=self.retries)
@@ -73,7 +109,7 @@ class DeliveryAudit:
             return
         if due:
             # If only options went silent, recover in small, fair batches.
-            due.sort(key=lambda t: self.sent_at.get(t, self.failed_since[t]))
+            due.sort(key=lambda t: self.sent_at.get(t, self.failed_since.get(t, now)))
             batch = due[:25]
             await feed.send_subscribe("NFO", batch)
             self.sent_at.update(dict.fromkeys(batch, now))
@@ -81,5 +117,5 @@ class DeliveryAudit:
             self.quotes.update(retries=self.retries, resent=batch)
 
     def status(self):
-        return dict(quotes=self.quotes, options=self.options,
+        return dict(vix=self.vix, quotes=self.quotes, options=self.options,
                     pending_checks=sum(len(v) for v in self.suspect.values()))

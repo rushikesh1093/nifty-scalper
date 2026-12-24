@@ -11,7 +11,7 @@ from sqlalchemy import select, func, desc
 async def inspect():
     print("================ LIVE SYSTEM DIAGNOSTIC ================")
     # 1. Check Redis
-    r = aioredis.from_url("redis://localhost:6379/0", encoding="utf-8", decode_responses=True)
+    r = aioredis.from_url("redis://127.0.0.1:6379/0", encoding="utf-8", decode_responses=True)
     await r.ping()
     print("[1] REDIS STATE:")
     for token, name in [("26000", "NIFTY (Spot)"), ("26009", "BANKNIFTY (Spot)"), ("26017", "INDIA VIX")]:

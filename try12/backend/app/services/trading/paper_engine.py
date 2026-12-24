@@ -130,6 +130,18 @@ def _greeks(price, spot, strike, expiry, option_type, now) -> tuple:
         return None, None
 
 
+async def _refresh_display_capital():
+    """Read committed positions in the current paper book, never a replay."""
+    if ctx().run_id != "PAPER" or not params().forward_trio:
+        return
+    try:
+        from app.services.trading.mode_manager import mode_manager
+        await mode_manager.reconcile_used_capital(session_factory=ctx().sessions)
+    except Exception:
+        # A successful close must stay successful. Periodic reconciliation retries.
+        logger.exception("Paper display refresh deferred")
+
+
 def _quote(tick: Optional[dict]) -> tuple:
     """(best_bid, best_ask, age_s) of a tick, for fills.*"""
     tick = tick or {}
@@ -498,6 +510,7 @@ class PaperEngine:
             return False
 
         pos_id, signal_id = entered.result
+        await _refresh_display_capital()
         self._publish_recorded(signal, signal_id, SignalStatus.SELECTED, TradingMode.PAPER)
         logger.info(
             "[PaperEngine] ✅ OPENED %s | %s %s %.0f%s | "
@@ -1286,7 +1299,13 @@ class PaperEngine:
             if p.forward_trio:
                 close_values["sizing_detail"] = {
                     **(pos.sizing_detail or {}),
-                    "exit_quote": fills.quote_record(tick, age, close_qty, "bid")}
+                    "exit_quote": fills.quote_record(tick, age, close_qty, "bid"),
+                    "exit_pricing": {
+                        "trigger": exit_price, "reason": fill_reason or reason,
+                        "source": exit_source, "quote_slippage_pct": p.quote_slippage_pct,
+                        "stale_tick_seconds": p.stale_tick_seconds,
+                        "quote_max_spread_pct": p.quote_max_spread_pct,
+                    }}
             close_stmt = (update(PaperPosition)
                           .where(PaperPosition.id == pos_id, PaperPosition.run_id == ctx().run_id, PaperPosition.is_open == True)  # noqa: E712
                           .values(**close_values))
@@ -1312,6 +1331,7 @@ class PaperEngine:
                 stats_error = exc
             await db.commit()
 
+        await _refresh_display_capital()
         if stats_error is not None:
             logger.error(
                 "[PaperEngine] stats write failed for pos %d — closed without stats, "

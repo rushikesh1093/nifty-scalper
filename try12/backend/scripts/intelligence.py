@@ -3,6 +3,10 @@
 import asyncio
 import json
 import logging
+import math
+from types import SimpleNamespace
+
+from app.services.trading import fills
 import shutil
 import socket
 import sqlite3
@@ -21,6 +25,8 @@ from app.core.config import settings
 from app.db.models.paper_trade import PaperPosition
 from app.services.market_data.data_health import in_session
 from app.services.market_data.timestamps import IST
+from app.services.trading.session_times import entry_cutoff
+from app.services.trading.signal_diagnostics import session_window_open
 from scripts.intel_analysis import BOOKS, DDL, analyse, compare, record, sample, walk
 from scripts.observer_books import TRIAL, primary, readonly, snapshot, trial, universe
 from scripts.observer_metrics import P, local, metrics
@@ -141,6 +147,27 @@ def capture_summary(rows, now):
     }
 
 
+async def capture_with_retry(cache, items, now):
+    """Keep one coherent snapshot per slot. Never splice or forward-fill."""
+    rows = await capture(cache, items)
+    initial = capture_summary(rows, now)
+    if not rows or initial["fresh"] == len(items):
+        return rows
+    await asyncio.sleep(0.25)
+    try:
+        retry = await capture(cache, items)
+    except Exception as exc:
+        LOG.warning("Quote retry failed (%s), retaining first batch", type(exc).__name__)
+        return rows
+    if not retry or int(retry[0][0] // 60) != int(rows[0][0] // 60):
+        return rows
+    later = capture_summary(retry, now)
+    if (later["fresh"] > initial["fresh"]
+            and set(initial["tokens"]).issubset(later["tokens"])):
+        return retry
+    return rows
+
+
 def store_batch(root, rows):
     if shutil.disk_usage(root).free < 5 * 1024**3:
         raise RuntimeError("Below 5 GiB reserve")
@@ -163,7 +190,7 @@ async def recorder(state, cache):
                 items = await contracts(cache, now)
                 last = now
             if in_session(now):
-                rows = await capture(cache, items)
+                rows = await capture_with_retry(cache, items, now)
                 await asyncio.to_thread(store_batch, ROOT, rows)
                 state.capture = capture_summary(rows, now)
             else:
@@ -225,6 +252,25 @@ def coverage(backend, cap):
             "unpriced": sorted((expected & sent) - fresh)}
 
 
+def cycle_stale(book, now):
+    """Entry cycles stop at cutoff. Heartbeats and square-off are checked separately."""
+    if not book.get("cycle"):
+        return True
+    last = local(book["cycle"])
+    if last > now or last.date() != now.date():
+        return True
+    profile = book.get("profile") or {}
+    buffer = profile.get("entry_cutoff_buffer_min")
+    if (profile.get("square_off_time") and isinstance(buffer, int) and buffer >= 0
+            and any(g.get("stage") == "CYCLE" and g.get("code") == "AFTER_ENTRY_CUTOFF"
+                    and g.get("count", 0) > 0 for g in book.get("gates", []))):
+        cutoff = entry_cutoff(profile["square_off_time"], buffer)
+        due = datetime.combine(now.date(), cutoff, tzinfo=now.tzinfo)
+        # Preserve a genuine stall before the last expected evaluation.
+        now = min(now, due)
+    return (now - last).total_seconds() > 180
+
+
 def health(parts, books, cap, now):
     issues = []
     h = parts["health"]
@@ -235,6 +281,8 @@ def health(parts, books, cap, now):
         or not h.get("session_valid")
     ):
         issues.append("Check backend, Redis or broker session")
+    if h.get("history_status") == "degraded":
+        issues.append("Historical candle verification unavailable")
     clock = h.get("clock") or {}
     publisher = h.get("publisher") or {}
     if clock.get("warning") or clock.get("stale"):
@@ -267,7 +315,10 @@ def health(parts, books, cap, now):
                 and t["token"] not in cap.get("tokens", [])
             ):
                 issues.append(label + " open contract missing valid quote")
-    if in_session(now) and now.strftime("%H:%M") >= "09:20":
+    # Workers wait after the signal window. Quote recording continues to 15:30.
+    expect_worker = (in_session(now) and now.strftime("%H:%M") >= "09:20"
+                     and session_window_open(now, settings.SESSION_START_IST, settings.SESSION_END_IST))
+    if expect_worker:
         for k in ("trial", "shadow"):
             if parts[k].get("state") != "Monitoring":
                 issues.append(k + " not monitoring during session")
@@ -309,9 +360,8 @@ def health(parts, books, cap, now):
         b = books[label]
         issues.extend(label + " / " + x for x in b["guards"])
         if (
-            in_session(now)
-            and "09:20" <= now.strftime("%H:%M") < "15:25"
-            and (not b["cycle"] or (now - local(b["cycle"])).total_seconds() > 180)
+            expect_worker
+            and cycle_stale(b, now)
         ):
             issues.append(label + " cycle stale")
         for t in b["positions"]:
@@ -339,6 +389,37 @@ def daily(data, day):
             "signals": sum(1 for s in b["signal_times"] if s[:10] == day),
         }
     return report
+
+
+def verified_stop_quote(trade):
+    """Require a contemporaneous executable bid AND reproduce the conservative fill."""
+    detail = trade.get("sizing") or {}
+    quote = detail.get("exit_quote") or {}
+    pricing = detail.get("exit_pricing") or {}
+    try:
+        if (trade["exit_source"] not in ("LTP_GAP", "STOP_CAP")
+                or pricing["source"] != trade["exit_source"]
+                or not pricing["reason"].startswith("SL")
+                or not trade["reason"].startswith("SL")):
+            return False
+        age = fills.tick_age_seconds(quote, local(trade["exit"]))
+        qty = trade["qty"]
+        bid, ask, ltp = (float(quote[k]) for k in ("best_bid", "best_ask", "ltp"))
+        trigger = float(pricing["trigger"])
+        if (not all(math.isfinite(x) and x > 0 for x in (bid, ask, ltp, trigger))
+                or age is None or not 0 <= quote["age_s"] <= age + 0.001
+                or not 0 < qty <= quote["best_bid_qty"] or quote["quantity"] != qty
+                or not 0 <= pricing["quote_slippage_pct"] < 100
+                or not 0 < pricing["stale_tick_seconds"] <= P.stale_tick_seconds
+                or not 0 < pricing["quote_max_spread_pct"] <= P.quote_max_spread_pct):
+            return False
+        policy = SimpleNamespace(forward_trio=True, **pricing)
+        if not fills.quote_valid(bid, ask, age, policy):
+            return False
+        return fills.exit_fill(trigger, ltp, bid, ask, age, pricing["reason"], policy) == (
+            trade["sell"], trade["exit_source"])
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return False
 
 
 def session_coverage(db, now, report):
@@ -374,9 +455,14 @@ def session_coverage(db, now, report):
                 continue
             detail = t.get("sizing") or {}
             for leg, side in (("entry", "ask"), ("exit", "bid")):
+                if leg == "exit" and verified_stop_quote(t):
+                    continue
                 quote = detail.get(leg + "_quote") or {}
-                if (not quote.get("ts") or quote.get("age_s") is None
-                        or not quote.get("best_" + side)
+                age = fills.tick_age_seconds(quote, local(t[leg]))
+                if (age is None or age > P.stale_tick_seconds
+                        or not isinstance(quote.get("age_s"), (float, int))
+                        or not fills.quote_valid(quote.get("best_bid"), quote.get("best_ask"),
+                                                 quote.get("age_s"), P)
                         or t.get(leg + "_source") != side.upper()):
                     gaps.append([name, t["id"], leg + " quote unverified"])
             first, last = (int(local(t[k]).timestamp() // 60) for k in ("entry", "exit"))
