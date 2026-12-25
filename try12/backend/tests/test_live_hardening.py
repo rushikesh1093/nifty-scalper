@@ -360,19 +360,27 @@ def _client_with(monkeypatch, responses):
 
     async def _sleep(s):
         sleeps.append(s)
+    monkeypatch.setattr(ac, "history_budget", ac.HistoryBudget(clock=lambda: sum(sleeps), store=None))
     monkeypatch.setattr(ac.AngelClient, "_client", _http)
     monkeypatch.setattr(ac.AngelClient, "ensure_logged_in", _ok)
     monkeypatch.setattr(ac.asyncio, "sleep", _sleep)
     return ac, calls, sleeps
 
 
-def test_historical_rate_limit_is_retried_with_backoff(monkeypatch):
+def test_historical_rate_limit_defers_next_pass_with_shared_backoff(monkeypatch):
     limited = "Access denied because of exceeding access rate"
     ac, calls, sleeps = _client_with(monkeypatch, [
         _Resp(403, limited), _Resp(403, limited), _Resp(200, data=[["t", 1, 2, 0.5, 1.5, 0]])])
-    rows = run(ac.AngelClient().get_candle_data("NSE", "99926000", "ONE_MINUTE", "a", "b"))
+    def fetch():
+        return run(ac.AngelClient().get_candle_data("NSE", "99926000", "ONE_MINUTE", "a", "b"))
+    for delay in (65, 125):
+        with pytest.raises(ac.HistoryDeferred):
+            fetch()
+        assert ac.history_budget.status()["cooldown_s"] == delay
+        sleeps.append(delay)
+    rows = fetch()
     assert rows == [["t", 1, 2, 0.5, 1.5, 0]] and len(calls) == 3
-    assert [s for s in sleeps if s >= 1] == [1.5, 3.0]               # backoff, not a hammer
+    assert sleeps == [65, 125]
 
 
 def test_other_403s_are_not_retried(monkeypatch):

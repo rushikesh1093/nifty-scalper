@@ -20,12 +20,16 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.db.base import AsyncSessionLocal
 from app.db.models.instrument import Instrument, InstrumentType
-from app.services.broker.angel_client import angel_client
+from app.services.broker.angel_client import angel_client, history_budget
 from app.services.broker.instrument_sync import sync_instruments, get_active_expiries, get_option_tokens
 from app.services.cache.redis_client import redis_cache
 from app.runtime.context import trading_day
 from app.services.market_data.feed import market_feed, TickData
 from app.services.market_data.tick_writer import tick_writer
+from app.services.market_data.tick_publisher import TickPublisher
+from app.services.market_data.clock_health import ClockHealth
+from app.services.market_data.admission import rejection
+from app.services.market_data.delivery_audit import DeliveryAudit
 
 from app.services.market_data.prev_session import SESSION_OPEN, SESSION_CLOSE
 from app.services.market_data.timestamps import IST, try_normalize_candle_timestamp
@@ -119,12 +123,196 @@ async def fill_ohlc_gaps(candles: list[dict], exchange: str) -> int:
         return 0
 
 
+async def _read_session_rows(token, start, end):
+    from app.db.models.ohlc import OHLC
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(select(OHLC).where(
+            OHLC.token == token, OHLC.interval == "ONE_MINUTE",
+            OHLC.timestamp >= start.astimezone(timezone.utc),
+            OHLC.timestamp <= end.astimezone(timezone.utc)))
+        rows = {}
+        for row in result.scalars():
+            stamp = row.timestamp
+            if stamp.tzinfo is None:  # SQLite test stores UTC without an offset
+                stamp = stamp.replace(tzinfo=timezone.utc)
+            t = stamp.astimezone(IST)
+            rows[t] = dict(token=token, symbol=row.symbol, interval=row.interval,
+                           timestamp=t.isoformat(), open=row.open, high=row.high,
+                           low=row.low, close=row.close, volume=row.volume or 0)
+        return rows
+
+
+def _verified_cache_times(cached, db, slots):
+    """Confirm settled bars by value. Never overwrite a conflicting live bar."""
+    seen = set()
+    for row in cached:
+        stamp = try_normalize_candle_timestamp(row.get("timestamp"))
+        if stamp not in slots:
+            continue
+        if stamp in seen:
+            raise RuntimeError("Duplicate settled candle in cache")
+        seen.add(stamp)
+        if stamp not in db:
+            # Insertion/readback must establish the authoritative row first.
+            continue
+        expected = db[stamp]
+        if (row.get("token", expected["token"]) != expected["token"]
+                or not _valid_bar(row)
+                or any(float(row.get(k) or 0) != float(expected[k])
+                       for k in ("open", "high", "low", "close", "volume"))):
+            raise RuntimeError(f"Cache candle conflict at {stamp.isoformat()}")
+    return seen
+
+
+async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_size=1, expected=None,
+                                  option=False, audit=None, status=None):
+    """Recover closed session holes. Never interpolate, replace a bar or emit a tick."""
+    if option and (exchange != "NFO" or not symbol.endswith(("CE", "PE"))):
+        raise ValueError("Unverified option contract")
+    if exchange == "NSE" and token in INDEX_HISTORICAL_TOKENS:
+        history_token = INDEX_HISTORICAL_TOKENS[token]
+    elif exchange == "NFO" and (option or symbol.endswith("FUT")) and isinstance(lot_size, int) and lot_size > 1:
+        history_token = token
+    else:
+        raise ValueError("Unverified instrument or lot size")
+    local = now.astimezone(IST)
+    start = datetime.combine(local.date(), SESSION_OPEN, IST)
+    end = min(local.replace(second=0, microsecond=0) - timedelta(minutes=2),
+              datetime.combine(local.date(), SESSION_CLOSE, IST) - timedelta(minutes=1))
+    if local.weekday() >= 5 or end < start:
+        return 0
+    db = await _read_session_rows(token, start, end)
+    if not db:
+        if status is not None:
+            status["waiting_for_anchor"] = True
+            status["missing"] = None
+            status["unconfirmed"] = 0
+            status["pending_tail"] = None
+        if expected:
+            raise ValueError("No live session anchor")
+        return 0
+    # Require a later persisted bar during trading. A disconnected feed must
+    # never turn into a synthetic stream driven by history alone.
+    if status is not None:
+        status.pop("waiting_for_anchor", None)
+        status["pending_tail"] = (max(0, int((end - max(db)).total_seconds() // 60))
+                                  if not option and local.time() < SESSION_CLOSE else 0)
+    if option:
+        start = max(start, min(db))
+    if option or local.time() < SESSION_CLOSE:
+        end = min(end, max(db))
+    slots = {start + timedelta(minutes=i) for i in range((end - start).seconds // 60 + 1)}
+    if any(row["symbol"] != symbol for row in db.values()):
+        raise ValueError("Mismatched session symbol")
+    missing = slots - db.keys()
+    if expected is not None and missing != expected:
+        raise ValueError("Session gaps changed")
+    cached = await redis_cache.get_candles(token, "ONE_MINUTE", 500)
+    cache_times = _verified_cache_times(cached, db, slots)
+    if audit is not None:
+        # Queued late messages can arrive continuously. Even without a pause in
+        # receipt time the candles on both edges of a missing run can be partial.
+        for t in missing:
+            for boundary in (t - timedelta(minutes=1), t + timedelta(minutes=1)):
+                if boundary in db:
+                    audit.add(boundary)
+    compare = (audit or set()) & db.keys() & slots
+    unresolved = set()
+    requested = missing | compare
+    if status is not None:
+        status["missing"] = len(missing)
+        status["comparison_only"] = bool(compare and not missing and not (slots - cache_times))
+        status["unconfirmed"] = len(compare)
+    if requested:
+        candles = await angel_client.get_candle_data(
+            exchange=exchange, symbol_token=history_token, interval="ONE_MINUTE",
+            option_repair=option,
+            from_date=min(requested).strftime("%Y-%m-%d %H:%M"),
+            to_date=max(requested).strftime("%Y-%m-%d %H:%M"))
+        verified = {}
+        for row in candles:
+            if not isinstance(row, (list, tuple)) or len(row) < 6:
+                raise ValueError("Malformed broker candle")
+            stamp = datetime.fromisoformat(str(row[0]))
+            if stamp.tzinfo is None:
+                raise ValueError("Ambiguous broker time")
+            t = stamp.astimezone(IST)
+            if t not in requested:
+                continue
+            bar = dict(token=token, symbol=symbol, interval="ONE_MINUTE",
+                       timestamp=t.isoformat(), open=row[1], high=row[2],
+                       low=row[3], close=row[4], volume=row[5])
+            if (t in verified or not _valid_bar(bar)
+                    or not all(isinstance(v, (float, int)) and not isinstance(v, bool) for v in row[1:6])
+                    or not float(row[5]).is_integer()):
+                raise ValueError("Duplicate or invalid broker candle")
+            if exchange == "NFO":
+                bar["volume"] = int(float(row[5])) * lot_size
+            verified[t] = bar
+        if compare and status is not None:
+            for t in sorted(compare):
+                if t not in verified:
+                    continue
+                fields = [k for k in ("open", "high", "low", "close", "volume")
+                          if db[t][k] != verified[t][k]]
+                if fields:
+                    status.setdefault("discrepancies", {})[t.isoformat()] = fields
+                status["compared"] = status.get("compared", 0) + 1
+                audit.discard(t)
+            status["unconfirmed"] = len(compare - verified.keys())
+        unresolved = missing - verified.keys()
+        if unresolved and not option:
+            raise ValueError("Incomplete broker response")
+        if unresolved:
+            # Illiquid contracts can have genuinely empty minutes. Do not
+            # create zero-volume prices or discard verified traded minutes.
+            missing -= unresolved
+            slots -= unresolved
+        if missing:
+            if not await fill_ohlc_gaps([verified[t] for t in sorted(missing)], exchange):
+                raise RuntimeError("Candle insertion failed")
+            db = await _read_session_rows(token, start, end)
+    if slots - db.keys() or any(not _valid_bar(db[t]) or db[t]["symbol"] != symbol for t in slots):
+        raise RuntimeError("Unverified candle after database readback")
+    for t in missing:
+        if any(db[t][k] != verified[t][k] for k in ("open", "high", "low", "close", "volume")):
+            # A concurrent writer may have won the insert. Preserve its values
+            # and require reconciliation before reporting successful recovery.
+            if audit is not None:
+                audit.add(t)
+            raise RuntimeError(f"Concurrent candle conflict at {t.isoformat()}")
+    absent = slots - _verified_cache_times(cached, db, slots)
+    if absent:
+        await redis_cache.merge_history(token, [db[t] for t in sorted(absent)])
+        check = await redis_cache.get_candles(token, "ONE_MINUTE", 500)
+        if slots - _verified_cache_times(check, db, slots):
+            raise RuntimeError("Cache recovery incomplete")
+    if status is not None:
+        status["missing"] = len(unresolved)
+        if missing or absent:
+            status["last_recovery"] = local.isoformat()
+    return len(missing | absent)
+
+
 class MarketManager:
     def __init__(self):
+        self.publisher = TickPublisher(redis_cache)
+        self._repair_task = None
+        self.recovery = {}
+        self.clock = ClockHealth()
+        self.audit = DeliveryAudit()
+        self._watch_symbols = {}
+        self._option_repair_task = None
+        self._clock_task = None
         self._published = {}
         self.cache_rejections = 0
         self.cache_failures = 0
-
+        self.future_quotes = 0
+        self._watch_key = None
+        self._watch_updated = None
+        self._watch_tokens = set()
+        self._watch_expiry = {}
+        self._watch_task = None
 
     async def _refresh_instruments(self, db: AsyncSession) -> None:
         try:
@@ -227,9 +415,61 @@ class MarketManager:
         logger.info("Subscribed India VIX token %s", settings.VIX_TOKEN)
 
         # 9. Start WebSocket feed
+        anchors = spot_tokens + [(token, symbol, "NFO") for token, symbol, _ in fut_tokens]
+        market_feed.guard.configure(anchors)
+        self.clock.track(anchors)
+        self._clock_task = asyncio.create_task(self.clock.monitor())
+        self.publisher.start()
         await market_feed.start()
-
+        self._watch_task = asyncio.create_task(self._follow_spot())
+        self._repair_task = asyncio.create_task(self._repair_minutes(anchors))
+        self._option_repair_task = asyncio.create_task(self._repair_options())
         logger.info("=== MarketManager startup complete ===")
+
+    async def _repair_options(self):
+        # One rotating contract per pass. The broker history limiter is shared
+        # with seeding. Keep this work independent of the live reader and indices.
+        while True:
+            await asyncio.sleep(4)
+            if history_budget.paused or history_budget.until > history_budget.clock():
+                continue
+            now = datetime.now(IST)
+            until = datetime.combine(now.date(), SESSION_CLOSE, IST) + timedelta(minutes=20)
+            if now.weekday() >= 5 or now.time() < SESSION_OPEN or now > until:
+                continue
+            candidates = [t for t in self._watch_symbols
+                          if self._watch_expiry.get(t, date.min) >= now.date()
+                          and (t in self._watch_tokens or self.audit.suspect.get(t))
+                          and now.timestamp() - self.audit.checked.get(t, 0) >= 180]
+            if not candidates:
+                continue
+            token = min(candidates, key=lambda t: self.audit.checked.get(t, 0))
+            self.audit.checked[token] = now.timestamp()
+            symbol = self._watch_symbols[token]
+            status = self.audit.options.setdefault(token, {"recovered": 0, "symbol": symbol})
+            try:
+                await self._repair_one(token, symbol, "NFO", now, status, option=True)
+            except Exception as exc:
+                status["error"] = type(exc).__name__
+                logger.warning("Option recovery deferred for %s (%s)", token, type(exc).__name__)
+
+    async def _repair_one(self, token, symbol, exchange, now, status, option=False):
+        if status.get("day") != now.date().isoformat():
+            status.clear()
+            status.update(day=now.date().isoformat(), symbol=symbol, recovered=0)
+        status["checked"] = now.isoformat()
+        status["comparison_only"] = False
+        lot = await self._lot_size(token) if exchange == "NFO" else 1
+        suspect = self.audit.suspect.setdefault(token, set())
+        suspect.intersection_update({t for t in suspect if t.date() == now.date()})
+        count = await recover_session_minutes(token, symbol, now, exchange=exchange,
+                                              lot_size=lot, option=option, audit=suspect,
+                                              status=status)
+        status["recovered"] += count
+        status.pop("error", None)
+        if count:
+            logger.info("Confirmed %d recovered minutes for %s", count, symbol)
+
 
     async def _seed_option_history(self, watchlist) -> None:
         try:
@@ -239,11 +479,50 @@ class MarketManager:
         except Exception as exc:                 # never takes the app down
             logger.warning("Background option history seed failed: %s", exc)
 
+    async def _repair_minutes(self, anchors):
+        while True:
+            await asyncio.sleep(60)
+            now = datetime.now(IST)
+            until = datetime.combine(now.date(), SESSION_CLOSE, IST) + timedelta(minutes=5)
+            if now.weekday() >= 5 or now.time() < SESSION_OPEN or now > until:
+                continue
+            for token, symbol, exchange in anchors:
+                # Publish one completed check. Do not mix the previous HTTP
+                # failure with the next check's partially updated fields.
+                status = dict(self.recovery.get(symbol, {"recovered": 0}))
+                status.pop("http_status", None)
+                status["checked"] = now.isoformat()
+                try:
+                    await self._repair_one(token, symbol, exchange, now, status)
+                except Exception as exc:
+                    status["error"] = type(exc).__name__
+                    if isinstance(exc, httpx.HTTPStatusError):
+                        status["http_status"] = exc.response.status_code
+                    logger.warning("Minute recovery deferred for %s (%s)", symbol, type(exc).__name__)
+                self.recovery[symbol] = status
+
     async def shutdown(self):
+        if self._option_repair_task:
+            self._option_repair_task.cancel()
+            await asyncio.gather(self._option_repair_task, return_exceptions=True)
+            self._option_repair_task = None
+        if self._clock_task:
+            self._clock_task.cancel()
+            await asyncio.gather(self._clock_task, return_exceptions=True)
+            self._clock_task = None
+        if self._repair_task:
+            self._repair_task.cancel()
+            await asyncio.gather(self._repair_task, return_exceptions=True)
+            self._repair_task = None
+        if self._watch_task:
+            self._watch_task.cancel()
+            await asyncio.gather(self._watch_task, return_exceptions=True)
+            self._watch_task = None
         task = getattr(self, "_option_seed_task", None)
         if task is not None and not task.done():
             task.cancel()
         await market_feed.stop()
+        await self.publisher.stop()
         await tick_writer.stop()
         # No logout here: the session stays cached in Redis so the next start can
         # reuse it (resume_or_login) instead of logging in again. It expires on its
@@ -256,14 +535,16 @@ class MarketManager:
         """Central tick dispatcher — runs for every WebSocket tick."""
         # Feed dispatch awaits each handler. Keep out-of-order packets in the
         # raw audit stream without letting them replace newer prices in Redis.
+        self.clock.record(tick)
         previous, exchanged = self._published.get(tick.token, (tick.received_at, 0))
-        if (not math.isfinite(tick.ltp) or tick.ltp <= 0
-                or tick.received_at < previous
-                or (tick.exchange_ts and (tick.exchange_ts < exchanged
-                    or tick.exchange_ts > tick.received_at.timestamp() * 1000))):
+        reason = rejection(tick.received_at, tick.exchange_ts, tick.ltp, previous, exchanged)
+        if reason:
+            if reason == "future":
+                self.future_quotes += 1
             self.cache_rejections += 1
             await tick_writer.push(tick)
             return
+        self.audit.observe(tick.token, previous, tick.received_at)
         tick_dict = {
             "token":        tick.token,
             "exchange":     tick.exchange,
@@ -282,6 +563,14 @@ class MarketManager:
             "ts":           tick.received_at.isoformat(),
         }
 
+        if self.publisher.task is not None:
+            # A single ordered Redis worker owns all network I/O. Socket processing
+            # and raw evidence must not wait for the previous snapshot's ACK.
+            self.publisher.submit(tick_dict)
+            self._published[tick.token] = (tick.received_at, tick.exchange_ts or exchanged)
+            await tick_writer.push(tick)
+            return
+
         try:
             # Cache LTP and full tick
             await redis_cache.set_snapshot(tick.token, tick_dict)
@@ -299,24 +588,86 @@ class MarketManager:
 
     # ── Watchlist builder ─────────────────────────────────────────────────────
 
-    async def _build_watchlist(self) -> list[tuple[str, str]]:
+    async def _follow_spot(self):
+        """Track the recorder's strike range without blocking websocket reads."""
+        while True:
+            try:
+                now = datetime.now(IST)
+                if (now.weekday() < 5 and now.hour >= 9 and now.time() < SESSION_CLOSE
+                        and market_feed.is_connected):
+                    try:
+                        await self.audit.check_vix(settings.VIX_TOKEN, redis_cache, market_feed)
+                    except Exception as exc:
+                        logger.warning("VIX refresh failed (%s)", type(exc).__name__)
+                    await self._refresh_watchlist(now)
+                    await self.audit.check_quotes(self._watch_tokens, redis_cache, market_feed)
+            except Exception:
+                logger.exception("Watchlist refresh failed; retrying on the next pass")
+            await asyncio.sleep(10)
+
+    async def _refresh_watchlist(self, now):
+        spots = {}
+        for name, token, step in (("NIFTY", settings.NIFTY_TOKEN, 50),
+                                  ("BANKNIFTY", settings.BANKNIFTY_TOKEN, 100)):
+            raw = await redis_cache.get_ltp(token)
+            if not raw:
+                bars = await redis_cache.get_candles(token, "ONE_MINUTE", 1)
+                raw = bars[-1].get("close") if bars else None
+            price = float(raw or 0)
+            if math.isfinite(price) and price > 0:
+                spots[name] = round(price / step) * step
+        if not spots:
+            return
+        key = (now.date(), tuple(spots.items()))
+        if (key != self._watch_key or self._watch_updated is None
+                or now - self._watch_updated >= timedelta(minutes=5)):
+            rows = await self._build_watchlist(spots, now.date())
+            self._watch_updated = now
+            self._watch_tokens = {str(t) for t, _ in rows}
+            per_index = 2 * WATCH_EXPIRIES * (2 * ATM_STRIKE_RADIUS + 1)
+            # Incomplete master: subscribe to available contracts and retry discovery.
+            self._watch_key = key if len(self._watch_tokens) == per_index * len(spots) else None
+
+        # Keep displaced strikes through expiry: an open book or a delayed
+        # recorder may still need them. Never remove index, future or manual tokens.
+        sent = set(market_feed.sent_nfo())
+        expired = sorted(t for t, expiry in self._watch_expiry.items() if expiry < now.date())
+        for i in range(0, len(expired), 50):
+            batch = expired[i:i+50]
+            await market_feed.send_unsubscribe("NFO", batch)
+            for t in batch:
+                self._watch_expiry.pop(t, None)
+                self._watch_symbols.pop(t, None)
+                self.audit.suspect.pop(t, None)
+                self.audit.options.pop(t, None)
+                self.audit.checked.pop(t, None)
+                self.audit.sent_at.pop(t, None)
+        missing = sorted(self._watch_tokens - sent)
+        for i in range(0, len(missing), 50):
+            await market_feed.send_subscribe("NFO", missing[i:i+50])
+            if i + 50 < len(missing):
+                await asyncio.sleep(0.05)
+
+    async def _build_watchlist(self, spots=None, as_of=None) -> list[tuple[str, str]]:
         """
         Returns list of (token, symbol) for:
           - Nifty CE/PE, the WATCH_EXPIRIES nearest expiries, ATM ± ATM_STRIKE_RADIUS strikes
           - BankNifty CE/PE, the same
-        Built at startup only: restart the backend each trading morning.
+        Startup may seed from history. Refreshes use only supplied market prices.
         """
         result = []
         async with AsyncSessionLocal() as db:
             for underlying in ["NIFTY", "BANKNIFTY"]:
-                expiries = await get_active_expiries(db, underlying, as_of=trading_day())
+                if spots is not None and underlying not in spots:
+                    continue
+                expiries = await get_active_expiries(db, underlying, as_of=as_of or trading_day())
                 if not expiries:
                     logger.warning("No expiries found for %s", underlying)
                     continue
 
 
                 # Get approximate ATM from spot LTP via REST
-                spot_ltp = await self._get_spot_ltp(underlying)
+                spot_ltp = spots[underlying] if spots is not None else await self._get_spot_ltp(underlying)
                 if spot_ltp:
                     step = 50 if underlying == "NIFTY" else 100
                     atm = round(spot_ltp / step) * step
@@ -342,6 +693,8 @@ class MarketManager:
                     instruments = await get_option_tokens(db, underlying, expiry, strike_range)
                     for inst in instruments:
                         result.append((inst.token, inst.symbol))
+                        self._watch_expiry[str(inst.token)] = expiry
+                        self._watch_symbols[str(inst.token)] = inst.symbol
                         tick_writer.register_symbol(inst.token, inst.symbol)
                     logger.info("[%s] watchlist: %d options for expiry %s",
                                 underlying, len(instruments), expiry)
@@ -388,6 +741,10 @@ class MarketManager:
         logger.info("Seeding historical OHLC for %d tokens...", len(watchlist))
         failed = []
         for token, symbol in watchlist:
+            # Keep the single background seeder asleep during endpoint-wide
+            # backoff rather than dropping the entire remaining chart queue.
+            while history_budget.until > history_budget.clock() or history_budget.paused:
+                await asyncio.sleep(min(10., max(1., history_budget.until - history_budget.clock())))
             try:
                 await self._seed_one_token(token, symbol, from_dt, to_dt)
             except Exception as exc:
@@ -649,7 +1006,8 @@ class MarketManager:
         except Exception as exc:
             logger.debug("lot size lookup failed for %s: %s", token, exc)
             lot = None
-        cache[token] = lot
+        if lot:
+            cache[token] = lot
         return lot
 
     async def _nearest_futures(self) -> list[tuple[str, str, str]]:

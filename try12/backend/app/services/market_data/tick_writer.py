@@ -5,7 +5,6 @@ Also builds rolling 1-minute OHLC candles in memory.
 """
 import asyncio
 import logging
-import math
 from datetime import datetime, timezone
 from typing import Optional
 
@@ -14,6 +13,8 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from app.db.base import AsyncSessionLocal
 from app.db.models.tick import Tick
 from app.db.models.ohlc import OHLC
+from app.core.config import settings
+from app.services.market_data.candle_quality import MinuteQuality, candle_rejected
 from app.services.market_data.feed import TickData
 from app.services.market_data.prev_session import SESSION_CLOSE, SESSION_OPEN
 from app.services.market_data.timestamps import IST
@@ -24,6 +25,12 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE     = 200   # Insert ticks when queue hits this size
 FLUSH_INTERVAL = 1.0   # Or flush every 1 second, whichever comes first
 CANDLE_INTERVAL = 60   # 1-minute candles (seconds)
+
+
+def batch_delay(tick):
+    # Leave time for commit and cache publication ahead of the :02 decision.
+    # Never synthesize a close before the first valid tick in a new minute.
+    return min(FLUSH_INTERVAL, 0.1) if tick.received_at.second < 2 else FLUSH_INTERVAL
 
 
 class CandleBuilder:
@@ -53,12 +60,9 @@ class CandleBuilder:
         # if a non-UTC aware value slips through, instead of relabelling it.
         now = tick.received_at.astimezone(timezone.utc).replace(second=0, microsecond=0)
         token = tick.token
-        if (not math.isfinite(tick.ltp) or tick.ltp <= 0 or (tick.volume or 0) < 0
-                or tick.received_at < self._latest.get(token, tick.received_at)
-                or (tick.exchange_ts and (
-                    tick.exchange_ts < self._exchange.get(token, 0)
-                    or tick.exchange_ts > tick.received_at.timestamp() * 1000
-                    or tick.exchange_ts < now.timestamp() * 1000))):
+        previous = self._latest.get(token)
+        if candle_rejected(tick.received_at, tick.exchange_ts, tick.ltp, tick.volume,
+                           previous, self._exchange.get(token, 0), now):
             self.rejected += 1
             return None
         self._latest[token] = tick.received_at
@@ -71,10 +75,15 @@ class CandleBuilder:
             if now > c["bucket_start"]:
                 # Minute rolled — emit completed candle
                 completed = self._finish(c)
-                # Start fresh candle; its volume counts from this candle's last cumulative
-                self._candles[token] = self._new_candle(tick, now, base=c["_cum"])
+                completed["quality"] = c["_quality"].finish(tick.received_at)
+                # A cumulative delta across a delivery hole is not one minute's volume.
+                # Use the same baseline as a mid-session startup after a gap.
+                adjacent = (now - c["bucket_start"]).total_seconds() == CANDLE_INTERVAL
+                base = c["_cum"] if adjacent else None
+                self._candles[token] = self._new_candle(tick, now, base=base)
             else:
                 # Update running candle
+                c["_quality"].add(tick.received_at)
                 c["high"]   = max(c["high"],  tick.ltp)
                 c["low"]    = min(c["low"],   tick.ltp)
                 c["close"]  = tick.ltp
@@ -84,6 +93,8 @@ class CandleBuilder:
         else:
             self._candles[token] = self._new_candle(tick, now)
 
+        if "_quality" not in self._candles[token]:
+            self._candles[token]["_quality"] = MinuteQuality(now, tick.received_at, previous)
         return completed
 
     @staticmethod
@@ -134,6 +145,8 @@ class TickWriter:
     def __init__(self):
         self._queue: asyncio.Queue[TickData] = asyncio.Queue(maxsize=10_000)
         self._candle_builder = CandleBuilder()
+        self._spot_gaps = {}
+        self._gap_day = None
         self._running = False
         self._pending = []
         self.failures = self.dropped = self.cache_errors = 0
@@ -175,13 +188,16 @@ class TickWriter:
                     self._pending.append(await asyncio.wait_for(self._queue.get(), FLUSH_INTERVAL))
                 except asyncio.TimeoutError:
                     continue
-                deadline = asyncio.get_running_loop().time() + FLUSH_INTERVAL
+                deadline = asyncio.get_running_loop().time() + batch_delay(self._pending[0])
                 while self._running and len(self._pending) < BATCH_SIZE:
                     remaining = deadline - asyncio.get_running_loop().time()
                     if remaining <= 0:
                         break
                     try:
-                        self._pending.append(await asyncio.wait_for(self._queue.get(), remaining))
+                        incoming = await asyncio.wait_for(self._queue.get(), remaining)
+                        self._pending.append(incoming)
+                        if incoming.received_at.second < 2:
+                            deadline = min(deadline, asyncio.get_running_loop().time() + batch_delay(incoming))
                     except asyncio.TimeoutError:
                         break
             await self._persist_pending()
@@ -210,6 +226,7 @@ class TickWriter:
         for token in {t.token for t in ticks}:
             if token in builder._candles:
                 builder._candles[token] = dict(builder._candles[token])
+                builder._candles[token]["_quality"] = copy.copy(builder._candles[token]["_quality"])
         publish = []
         tick_rows   = []
         candle_rows = []
@@ -254,6 +271,7 @@ class TickWriter:
                     "close":     completed["close"],
                     "volume":    completed["volume"],
                     "oi":        completed["oi"],
+                    "quality":   completed["quality"],
                 }
                 publish.append(redis_candle)
 
@@ -304,6 +322,7 @@ class TickWriter:
         self.commit_uncertain = False
         self._candle_builder = builder
         for candle in publish:
+            self._record_quality(candle)
             try:
                 await redis_cache.push_candle(candle["token"], "ONE_MINUTE", candle)
             except Exception:
@@ -318,8 +337,19 @@ class TickWriter:
                 self._pending.append(self._queue.get_nowait())
             await self._persist_pending()
 
+    def _record_quality(self, candle):
+        token, stamp = candle["token"], candle["timestamp"]
+        if token not in (settings.NIFTY_TOKEN, settings.BANKNIFTY_TOKEN):
+            return
+        if self._gap_day is None or stamp[:10] > self._gap_day:
+            self._spot_gaps.clear()
+            self._gap_day = stamp[:10]
+        if stamp[:10] == self._gap_day and candle["quality"]["incomplete"]:
+            self._spot_gaps[token, stamp] = dict(token=token, minute=stamp, **candle["quality"])
+
     def diagnostics(self):
         return {
+            "spot_gaps": list(self._spot_gaps.values()),
             "running": bool(self._task and not self._task.done()),
             "pending": len(self._pending) + self._queue.qsize(),
             "failures": self.failures,

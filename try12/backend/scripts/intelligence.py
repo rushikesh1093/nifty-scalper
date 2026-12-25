@@ -3,6 +3,10 @@
 import asyncio
 import json
 import logging
+import math
+from types import SimpleNamespace
+
+from app.services.trading import fills
 import shutil
 import socket
 import sqlite3
@@ -20,14 +24,18 @@ from sqlalchemy import select
 from app.core.config import settings
 from app.db.models.paper_trade import PaperPosition
 from app.services.market_data.data_health import in_session
+from app.services.market_data.candle_quality import afternoon_gaps
 from app.services.market_data.timestamps import IST
+from app.services.trading.session_times import entry_cutoff
+from app.services.trading.signal_diagnostics import session_window_open
 from scripts.intel_analysis import BOOKS, DDL, analyse, compare, record, sample, walk
 from scripts.observer_books import TRIAL, primary, readonly, snapshot, trial, universe
-from scripts.observer_metrics import local, metrics
+from scripts.observer_metrics import P, local, metrics
 
 ROOT = TRIAL.parents[1] / "intelligence_data"
 SHADOW = TRIAL.parents[1] / "shadow_data" / "momentum.sqlite3"
 LOG = logging.getLogger("intelligence")
+EXPECTED_CONTRACTS = 168
 SLOTS = {
     "08:55": "Database, Redis and authentication",
     "09:05": "Contracts and profiles",
@@ -105,6 +113,62 @@ async def capture(cache, items, now=None):
     return data
 
 
+def capture_summary(rows, now):
+    """Separate market data delivery from the stricter paper quote filter."""
+    fresh, valid, wide, bad_ltp = set(), set(), set(), set()
+    for row in rows:
+        token = row[1]
+        bid, ask, ltp = row[8:11]
+        age = row[17]
+        # sample() normalizes non-finite prices to None. Keep its stored
+        # validity and the token list used for open positions unchanged.
+        if row[-1]:
+            valid.add(token)
+        if (age is None or not 0 <= age <= P.stale_tick_seconds
+                or not bid or not ask or not 0 < bid <= ask):
+            continue
+        fresh.add(token)
+        if not ltp or ltp <= 0:
+            bad_ltp.add(token)
+        elif not row[-1]:
+            wide.add(token)
+    return {
+        "mode": "Recording",
+        "expected": [r[1] for r in rows],
+        "contracts": len({r[1] for r in rows}),
+        "fresh": len(fresh),
+        "fresh_tokens": sorted(fresh),
+        "tokens": sorted(valid),
+        "valid": len(valid),
+        "wide_tokens": sorted(wide),
+        "invalid_ltp": sorted(bad_ltp),
+        "spread_limit": P.quote_max_spread_pct,
+        "received": sum(bool(r[15]) for r in rows),
+        "at": datetime.fromtimestamp(rows[0][0], IST).isoformat() if rows else now.isoformat(),
+    }
+
+
+async def capture_with_retry(cache, items, now):
+    """Keep one coherent snapshot per slot. Never splice or forward-fill."""
+    rows = await capture(cache, items)
+    initial = capture_summary(rows, now)
+    if not rows or initial["fresh"] == len(items):
+        return rows
+    await asyncio.sleep(0.25)
+    try:
+        retry = await capture(cache, items)
+    except Exception as exc:
+        LOG.warning("Quote retry failed (%s), retaining first batch", type(exc).__name__)
+        return rows
+    if not retry or int(retry[0][0] // 60) != int(rows[0][0] // 60):
+        return rows
+    later = capture_summary(retry, now)
+    if (later["fresh"] > initial["fresh"]
+            and set(initial["tokens"]).issubset(later["tokens"])):
+        return retry
+    return rows
+
+
 def store_batch(root, rows):
     if shutil.disk_usage(root).free < 5 * 1024**3:
         raise RuntimeError("Below 5 GiB reserve")
@@ -127,17 +191,9 @@ async def recorder(state, cache):
                 items = await contracts(cache, now)
                 last = now
             if in_session(now):
-                rows = await capture(cache, items)
+                rows = await capture_with_retry(cache, items, now)
                 await asyncio.to_thread(store_batch, ROOT, rows)
-                state.capture = {
-                    "mode": "Recording",
-                    "expected": [i[1] for i in items],
-                    "contracts": len(items),
-                    "fresh": sum(r[-1] for r in rows),
-                    "tokens": [r[1] for r in rows if r[-1]],
-                    "received": sum(bool(r[15]) for r in rows),
-                    "at": now.isoformat(),
-                }
+                state.capture = capture_summary(rows, now)
             else:
                 state.capture = {
                     "mode": "Outside session",
@@ -190,11 +246,30 @@ def coverage(backend, cap):
     if not expected or "sent_nfo" not in backend:
         return None
     sent = set(backend["sent_nfo"])
-    fresh = set(cap.get("tokens", []))
+    fresh = set(cap.get("fresh_tokens", cap.get("tokens", [])))
     return {"expected": len(expected), "sent": len(expected & sent),
             "fresh": len(expected & fresh),
             "missing": sorted(expected - sent),
             "unpriced": sorted((expected & sent) - fresh)}
+
+
+def cycle_stale(book, now):
+    """Entry cycles stop at cutoff. Heartbeats and square-off are checked separately."""
+    if not book.get("cycle"):
+        return True
+    last = local(book["cycle"])
+    if last > now or last.date() != now.date():
+        return True
+    profile = book.get("profile") or {}
+    buffer = profile.get("entry_cutoff_buffer_min")
+    if (profile.get("square_off_time") and isinstance(buffer, int) and buffer >= 0
+            and any(g.get("stage") == "CYCLE" and g.get("code") == "AFTER_ENTRY_CUTOFF"
+                    and g.get("count", 0) > 0 for g in book.get("gates", []))):
+        cutoff = entry_cutoff(profile["square_off_time"], buffer)
+        due = datetime.combine(now.date(), cutoff, tzinfo=now.tzinfo)
+        # Preserve a genuine stall before the last expected evaluation.
+        now = min(now, due)
+    return (now - last).total_seconds() > 180
 
 
 def health(parts, books, cap, now):
@@ -207,6 +282,21 @@ def health(parts, books, cap, now):
         or not h.get("session_valid")
     ):
         issues.append("Check backend, Redis or broker session")
+    if h.get("history_status") == "degraded":
+        issues.append("Historical candle verification unavailable")
+    clock = h.get("clock") or {}
+    publisher = h.get("publisher") or {}
+    if clock.get("warning") or clock.get("stale"):
+        issues.append("Check Windows time synchronization or drift")
+    if clock.get("future_warning"):
+        issues.append("Future timestamps rejected in the last minute")
+    if publisher.get("pressure") or publisher.get("degraded"):
+        issues.append("Quote publisher under pressure")
+    if (h.get("delivery") or {}).get("stale"):
+        issues.append("Required market stream stalled")
+    if any(v.get("discrepancies") or v.get("unconfirmed")
+           for v in (h.get("minute_recovery") or {}).values()):
+        issues.append("Index or future has disputed candle evidence")
     current = coverage(h, cap)
     if in_session(now) and current and current["missing"]:
         issues.append(f'{len(current["missing"])} current option tokens missing from subscription sends')
@@ -225,8 +315,11 @@ def health(parts, books, cap, now):
                 and in_session(now)
                 and t["token"] not in cap.get("tokens", [])
             ):
-                issues.append(label + " open contract missing fresh quote")
-    if in_session(now) and now.strftime("%H:%M") >= "09:20":
+                issues.append(label + " open contract missing valid quote")
+    # Workers wait after the signal window. Quote recording continues to 15:30.
+    expect_worker = (in_session(now) and now.strftime("%H:%M") >= "09:20"
+                     and session_window_open(now, settings.SESSION_START_IST, settings.SESSION_END_IST))
+    if expect_worker:
         for k in ("trial", "shadow"):
             if parts[k].get("state") != "Monitoring":
                 issues.append(k + " not monitoring during session")
@@ -249,14 +342,16 @@ def health(parts, books, cap, now):
     ):
         issues.append("Recorder unavailable or stale")
     if now.strftime("%H:%M") >= "09:05" and (
-        cap.get("contracts") != 168 or h.get("subscriptions") != 173
+        cap.get("contracts") != EXPECTED_CONTRACTS or (h.get("subscriptions") or 0) < 173
     ):
         issues.append("Check option coverage and subscriptions")
     if in_session(now):
         if not cap.get("received"):
             issues.append("No option ticks")
-        if now.strftime("%H:%M") >= "09:20" and (cap.get("fresh") or 0) < 168:
-            issues.append("Incomplete fresh bid/ask coverage")
+        if now.strftime("%H:%M") >= "09:20" and (cap.get("fresh") or 0) < EXPECTED_CONTRACTS:
+            issues.append(f"Incomplete fresh bid/ask coverage ({cap.get('fresh') or 0}/{EXPECTED_CONTRACTS})")
+        if cap.get("invalid_ltp"):
+            issues.append(f"{len(cap['invalid_ltp'])} fresh quotes missing a positive last price")
         if monitor.get("market", {}).get("status") != "OK":
             issues.append("Check candle and quote integrity")
     for label in BOOKS:
@@ -266,9 +361,8 @@ def health(parts, books, cap, now):
         b = books[label]
         issues.extend(label + " / " + x for x in b["guards"])
         if (
-            in_session(now)
-            and "09:20" <= now.strftime("%H:%M") < "15:25"
-            and (not b["cycle"] or (now - local(b["cycle"])).total_seconds() > 180)
+            expect_worker
+            and cycle_stale(b, now)
         ):
             issues.append(label + " cycle stale")
         for t in b["positions"]:
@@ -298,10 +392,214 @@ def daily(data, day):
     return report
 
 
-def archive(db, now, data, issues, cap):
+def verified_stop_quote(trade):
+    """Require a contemporaneous executable bid AND reproduce the conservative fill."""
+    detail = trade.get("sizing") or {}
+    quote = detail.get("exit_quote") or {}
+    pricing = detail.get("exit_pricing") or {}
+    try:
+        if (trade["exit_source"] not in ("LTP_GAP", "STOP_CAP")
+                or pricing["source"] != trade["exit_source"]
+                or not pricing["reason"].startswith("SL")
+                or not trade["reason"].startswith("SL")):
+            return False
+        age = fills.tick_age_seconds(quote, local(trade["exit"]))
+        qty = trade["qty"]
+        bid, ask, ltp = (float(quote[k]) for k in ("best_bid", "best_ask", "ltp"))
+        trigger = float(pricing["trigger"])
+        if (not all(math.isfinite(x) and x > 0 for x in (bid, ask, ltp, trigger))
+                or age is None or not 0 <= quote["age_s"] <= age + 0.001
+                or not 0 < qty <= quote["best_bid_qty"] or quote["quantity"] != qty
+                or not 0 <= pricing["quote_slippage_pct"] < 100
+                or not 0 < pricing["stale_tick_seconds"] <= P.stale_tick_seconds
+                or not 0 < pricing["quote_max_spread_pct"] <= P.quote_max_spread_pct):
+            return False
+        policy = SimpleNamespace(forward_trio=True, **pricing)
+        if not fills.quote_valid(bid, ask, age, policy):
+            return False
+        return fills.exit_fill(trigger, ltp, bid, ask, age, pricing["reason"], policy) == (
+            trade["sell"], trade["exit_source"])
+    except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+        return False
+
+
+def session_coverage(db, now, report):
+    """Use the actual rotating contract set. Capture emits one row per
+    expected token even when no tick exists. A batch must also meet the
+    independent subscription count check, not just cover its own subset.
+    """
+    start = now.replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
+    end = now.replace(hour=15, minute=30, second=0, microsecond=0).timestamp()
+    valid_samples = minutes = complete = 0
+    by_token = {}
+    for token, expected, valid in db.execute(
+        """SELECT token, count(*), sum(ok) FROM
+           (SELECT token, cast(at/60 AS INTEGER) AS m, max(valid) AS ok
+            FROM quotes WHERE at>=? AND at<? GROUP BY token,m) GROUP BY token""",
+        (start, end),
+    ):
+        by_token[token] = {"expected_minutes": expected, "valid_minutes": valid}
+    for n, good, full in db.execute(
+        """SELECT sum(good), max(good), max(total=? AND good=total) FROM
+           (SELECT at, count(*) AS total, sum(valid) AS good FROM quotes
+            WHERE at>=? AND at<? GROUP BY at) GROUP BY cast(at/60 AS INTEGER)""",
+        (EXPECTED_CONTRACTS, start, end),
+    ):
+        valid_samples += n
+        minutes += int(good > 0)
+        complete += full
+    gaps = []
+    for name, book in report.items():
+        for t in book["trades"]:
+            if not t["exit"]:
+                gaps.append([name, t["id"], "open"])
+                continue
+            detail = t.get("sizing") or {}
+            for leg, side in (("entry", "ask"), ("exit", "bid")):
+                if leg == "exit" and verified_stop_quote(t):
+                    continue
+                quote = detail.get(leg + "_quote") or {}
+                age = fills.tick_age_seconds(quote, local(t[leg]))
+                if (age is None or age > P.stale_tick_seconds
+                        or not isinstance(quote.get("age_s"), (float, int))
+                        or not fills.quote_valid(quote.get("best_bid"), quote.get("best_ask"),
+                                                 quote.get("age_s"), P)
+                        or t.get(leg + "_source") != side.upper()):
+                    gaps.append([name, t["id"], leg + " quote unverified"])
+            first, last = (int(local(t[k]).timestamp() // 60) for k in ("entry", "exit"))
+            covered = db.execute(
+                """SELECT count(distinct cast(at/60 AS INTEGER)) FROM quotes
+                   WHERE token=? AND valid=1 AND at>=? AND at<?""",
+                (t["token"], first * 60, (last + 1) * 60),
+            ).fetchone()[0]
+            if covered != last - first + 1:
+                gaps.append([name, t["id"], "missing contract minute"])
+    return {"valid_samples": valid_samples, "minutes_with_quotes": minutes,
+            "complete_minutes": complete, "contracts": by_token, "trade_gaps": gaps,
+            "outages": quote_outages(db, start, end)}
+
+
+def quote_outages(db, start, end):
+    """Distinguish missing recorder minutes from captures with no valid quotes."""
+    seen = dict(db.execute(
+        """SELECT cast(at/60 AS INTEGER), max(valid) FROM quotes
+           WHERE at>=? AND at<? GROUP BY cast(at/60 AS INTEGER)""", (start, end)))
+    ranges = []
+    for minute in range(int(start // 60), int(end // 60)):
+        if seen.get(minute):
+            continue
+        reason = "no_valid_quotes" if minute in seen else "no_capture"
+        stamp = datetime.fromtimestamp(minute * 60, IST).isoformat()
+        if not ranges or ranges[-1]["reason"] != reason or ranges[-1]["end"] != stamp:
+            ranges.append(dict(reason=reason, start=stamp, minutes=0))
+        ranges[-1]["end"] = datetime.fromtimestamp((minute + 1) * 60, IST).isoformat()
+        ranges[-1]["minutes"] += 1
+    return ranges
+
+
+def validation_reasons(report, issues, checks, coverage):
+    reasons = []
+    if len(report) != 3:
+        reasons.append("Incomplete book set")
+    for label, book in report.items():
+        if not book["evaluated"]:
+            reasons.append(label + " no evaluations")
+        if book["metrics"]["open"]:
+            reasons.append(label + " open positions")
+    reasons.extend(issues)
+    if set(checks) - set(SLOTS):
+        reasons.append("Unexpected check slots")
+    for slot in SLOTS:
+        if slot not in checks:
+            reasons.append(slot + " check missing")
+        elif checks[slot]:
+            reasons.append(slot + " check failed")
+    if coverage["complete_minutes"] < 350:
+        reasons.append("Fewer than 350 complete quote minutes")
+    if coverage["trade_gaps"]:
+        reasons.append("Incomplete execution evidence")
+    return reasons
+
+
+def diagnostics(h):
+    result = {k: h.get(k) for k in ("clock", "delivery", "publisher", "history_budget",
+                                     "minute_recovery", "delivery_audit") if h.get(k)}
+    result["spot_gaps"] = (h.get("writer") or {}).get("spot_gaps", [])
+    return result
+
+
+def capture_integrity(db, now, evidence):
+    """Keep short incidents between scheduled checks, including across restarts."""
+    # Include the last candle published after the close. A comparison or
+    # recovery later in the day cannot certify uninterrupted tick delivery.
+    for gap in evidence.get("spot_gaps", []):
+        if gap["minute"][:10] == str(now.date()):
+            db.execute("INSERT OR IGNORE INTO spot_candle_gaps VALUES(?,?,?,?)",
+                       (str(now.date()), gap["token"], gap["minute"], json.dumps(gap, allow_nan=False)))
+    if not in_session(now):
+        return
+    clock = evidence.get("clock") or {}
+    delivery = evidence.get("delivery") or {}
+    faults = []
+    if clock.get("state") != "observed" or clock.get("warning") or clock.get("stale"):
+        faults.append("Clock unverified or drifting")
+    if clock.get("future_warning"):
+        faults.append("Future tick burst")
+    if not delivery or delivery.get("stale") or delivery.get("awaiting_streams"):
+        faults.append("Required streams unverified")
+    payload = dict(clock=clock, faults=faults, binary_age_s=delivery.get("binary_age_s"),
+                   generation=delivery.get("generation"), history=evidence.get("history_budget"))
+    db.execute("INSERT OR IGNORE INTO integrity_samples VALUES(?,?,?)",
+               (str(now.date()), now.timestamp(), json.dumps(payload, allow_nan=False)))
+
+
+def integrity_summary(db, now, evidence):
+    start = now.replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
+    end = start + 375 * 60
+    last, gap, samples = start, 0, 0
+    faults = {}
+    for at, body in db.execute("SELECT at,evidence FROM integrity_samples WHERE day=? ORDER BY at",
+                               (str(now.date()),)):
+        gap = max(gap, at - last)
+        last = at
+        samples += 1
+        for reason in json.loads(body)["faults"]:
+            faults.setdefault(reason, datetime.fromtimestamp(at, IST).isoformat())
+    gap = max(gap, end - last)
+    if gap > 120:
+        faults["Integrity monitoring gap over 120 seconds"] = None
+    for row in (evidence.get("delivery") or {}).get("outages", []):
+        if row.get("start", "").startswith(str(now.date())):
+            faults.setdefault("Required stream outage", row["start"])
+    gaps = [json.loads(row[0]) for row in db.execute(
+        "SELECT evidence FROM spot_candle_gaps WHERE day=? ORDER BY minute,token", (str(now.date()),))]
+    if gaps:
+        faults["Intraminute spot delivery gap"] = min(g["gap_start"] for g in gaps)
+    return dict(samples=samples, longest_gap_s=round(gap, 3), first_faults=faults, spot_gaps=gaps)
+
+
+def affected_setups(report, gaps):
+    """NIFTY afternoon signal inputs, independent of contract execution gaps."""
+    minutes = {local(g["minute"]) for g in gaps if g["token"] == SPOTS["NIFTY"]}
+    affected = []
+    for book, data in report.items():
+        for trade in data["trades"]:
+            if trade.get("strategy") != "AFTERNOON_CONTINUATION":
+                continue
+            source = (trade.get("sizing") or {}).get("source_minute")
+            if not source:
+                continue
+            overlap = afternoon_gaps(local(source), minutes)
+            if overlap:
+                affected.append(dict(book=book, trade=trade["id"], source_minute=source, gaps=overlap))
+    return affected
+
+
+def archive(db, now, data, issues, cap, evidence=None):
     day = str(now.date())
     hm = now.strftime("%H:%M")
     if now.weekday() < 5:
+        capture_integrity(db, now, evidence or {})
         for slot in SLOTS:
             due = now.replace(
                 hour=int(slot[:2]), minute=int(slot[3:]), second=0, microsecond=0
@@ -322,22 +620,12 @@ def archive(db, now, data, issues, cap):
                     "SELECT slot,result FROM checks WHERE day=?", (day,)
                 )
             }
-            start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-            rows, minutes = db.execute(
-                "SELECT count(*),count(distinct cast(at/60 as int)) FROM quotes WHERE at>=? AND valid=1",
-                (start,),
-            ).fetchone()
-            coverage = {"valid_samples": rows, "minutes_with_quotes": minutes}
-            eligible = (
-                len(report) == 3
-                and all(
-                    b["evaluated"] and not b["metrics"]["open"] for b in report.values()
-                )
-                and not issues
-                and len(checks) == len(SLOTS)
-                and not any(checks.values())
-                and minutes >= 350
-            )
+            coverage = session_coverage(db, now, report)
+            reasons = validation_reasons(report, issues, checks, coverage)
+            integrity = integrity_summary(db, now, evidence or {})
+            integrity["affected_setups"] = affected_setups(report, integrity["spot_gaps"])
+            reasons.extend(integrity["first_faults"])
+            eligible = not reasons
             body = {
                 "day": day,
                 "created": now.isoformat(),
@@ -347,6 +635,9 @@ def archive(db, now, data, issues, cap):
                 "coverage": coverage,
                 "checks": checks,
                 "eligible": eligible,
+                "validation_reasons": reasons,
+                "integrity": integrity,
+                "diagnostics": evidence or {},
             }
             db.execute(
                 "INSERT INTO reports VALUES(?,?)",
@@ -366,7 +657,8 @@ def archive(db, now, data, issues, cap):
     dates = []
     for d, body in db.execute("SELECT day,body FROM reports ORDER BY day"):
         r = json.loads(body)
-        dates.append({"day": d, "eligible": r["eligible"]})
+        dates.append({"day": d, "eligible": r["eligible"],
+                      "reasons": r.get("validation_reasons", [])})
         if r["eligible"]:
             records.append(
                 {"day": d, **{k: v["metrics"]["net"] for k, v in r["books"].items()}}
@@ -384,7 +676,7 @@ def build(root, parts, books, cap, since, now):
         data = analyse(db, books, now)
         for k, b in books.items():
             data[k]["signal_times"] = [s["at"] for s in b["signals"]]
-        schedule, reports, validation = archive(db, now, data, issues, cap)
+        schedule, reports, validation = archive(db, now, data, issues, cap, diagnostics(parts["health"]))
         start = now.replace(hour=0, minute=0, second=0, microsecond=0)
         samples = db.execute(
             "SELECT count(*) FROM quotes WHERE at>=?", (start.timestamp(),)
@@ -406,6 +698,7 @@ def build(root, parts, books, cap, since, now):
         "recorder": {**cap, "samples": samples, "latest": latest},
         "alerts": issues,
         "health": parts["health"].get("status"),
+        "diagnostics": diagnostics(parts["health"]),
         "subscriptions": parts["health"].get("subscriptions"),
         "coverage": coverage(parts["health"], cap),
         "writer": parts["health"].get("writer"),
@@ -483,7 +776,7 @@ async def lifespan(app):
                 await e.dispose()
 
 
-app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+app = FastAPI(title="TradeMatrix | Trading Intelligence Centre", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 @app.get("/")

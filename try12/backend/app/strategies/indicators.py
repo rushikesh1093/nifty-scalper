@@ -339,10 +339,16 @@ def resample(candles: list[dict], minutes: int) -> list[dict]:
         start = dt - timedelta(minutes=offset)
         buckets.setdefault(start, []).append(by_minute[dt])
 
-    return [
-        {"start": start, "end": start + timedelta(minutes=minutes), "timestamp": start.isoformat(),
-         "open": float(rows[0]["open"]), "high": max(float(r["high"]) for r in rows),
-         "low": min(float(r["low"]) for r in rows), "close": float(rows[-1]["close"]),
-         "volume": sum(float(r.get("volume") or 0) for r in rows)}
-        for start, rows in buckets.items() if len(rows) == minutes
-    ]
+    result = []
+    for start, rows in buckets.items():
+        if len(rows) != minutes:
+            continue
+        bar = {"start": start, "end": start + timedelta(minutes=minutes), "timestamp": start.isoformat(),
+               "open": float(rows[0]["open"]), "high": max(float(r["high"]) for r in rows),
+               "low": min(float(r["low"]) for r in rows), "close": float(rows[-1]["close"]),
+               "volume": sum(float(r.get("volume") or 0) for r in rows)}
+        gaps = [r["timestamp"] for r in rows if (r.get("quality") or {}).get("incomplete")]
+        if gaps:
+            bar["quality"] = {"incomplete": True, "affected_minutes": gaps}
+        result.append(bar)
+    return result

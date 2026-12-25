@@ -458,10 +458,13 @@ def render_markdown(rep: dict) -> str:
     L.append("")
     rows = [[d["underlying"], d["day"], d["status"], d["cause"] or "", d["spot_candles"],
              d["option_tokens_with_ticks"], d["option_tick_minutes"], d["snapshot_cadence_s"],
-             d["nearest_dte"], d["chosen_expiry"], d["unattributed_tokens"]]
+             d["nearest_dte"], d["chosen_expiry"], d["unattributed_tokens"],
+             len(d["spot_gaps"]) if "spot_gaps" in d else "unknown",
+             d.get("spot_minutes_unverified", "unknown")]
             for d in s["2"]["days"]]
     L += _table(["und", "day", "status", "cause", "candles", "opt tokens", "tick min",
-                 "snap cadence s", "nearest DTE", "expiry", "unattributed tokens"], rows)
+                 "snap cadence s", "nearest DTE", "expiry", "unattributed tokens",
+                 "spot minutes with gaps", "spot minutes unverified"], rows)
     L += [f"- engine: {json.dumps(s['2']['engine'], default=str)}",
           f"- signals by strategy: {json.dumps(s['2']['signals_by_strategy'])}",
           f"- oi_iv_context_missing per underlying-day: {json.dumps(s['2']['oi_iv_context_missing'])}", ""]

@@ -114,11 +114,13 @@ async def load_day(db, day: date, underlyings) -> DayData:
     if tokens:
         for t in (await db.execute(select(Tick).where(
                 Tick.token.in_(sorted(tokens)), Tick.timestamp >= start, Tick.timestamp < end,
-        ).order_by(Tick.timestamp, Tick.id))).scalars().all():
+        ).order_by(Tick.id))).scalars().all():
             data.ticks.setdefault(t.token, []).append({
                 "token": t.token, "timestamp": t.timestamp, "ltp": t.ltp, "open": t.open,
                 "high": t.high, "low": t.low, "close": t.close, "volume": t.volume,
                 "oi": t.oi, "best_bid": t.best_bid, "best_ask": t.best_ask,
+                "exchange_ts": t.exchange_ts, "best_bid_qty": t.best_bid_qty,
+                "best_ask_qty": t.best_ask_qty,
             })
 
     by_set: dict[tuple, list[dict]] = {}

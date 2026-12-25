@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS quotes(
 CREATE INDEX IF NOT EXISTS sample ON quotes(at);
 CREATE TABLE IF NOT EXISTS checks(day TEXT,slot TEXT,at TEXT,result TEXT, PRIMARY KEY(day,slot));
 CREATE TABLE IF NOT EXISTS reports(day TEXT PRIMARY KEY,body TEXT);
+CREATE TABLE IF NOT EXISTS integrity_samples(
+ day TEXT, at REAL, evidence TEXT, PRIMARY KEY(day,at));
+CREATE TABLE IF NOT EXISTS spot_candle_gaps(
+ day TEXT, token TEXT, minute TEXT, evidence TEXT, PRIMARY KEY(day,token,minute));
 """
 
 
