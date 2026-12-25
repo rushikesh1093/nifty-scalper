@@ -46,7 +46,7 @@ for(const [label,b] of [['Shadow',d.shadow],['Original',d.current]])row('books',
 const m=d.momentum;
 const ema=m.ema_delta_comparison;
 el('emaRows').replaceChildren();
-el('emaCount').textContent=ema?ema.recorded+' recorded · '+ema.different+' different strikes':'Comparison unavailable';
+el('emaCount').textContent=ema?ema.recorded+' recorded · '+ema.different+' different strikes · '+(ema.unavailable??'—')+' unavailable · '+(ema.unrecorded??'—')+' unrecorded (all NIFTY EMA positions, including older entries). Quotes only.':'Comparison unavailable';
 const quote=q=>q?[q.strike,q.delta==null?'—':Math.abs(q.delta).toFixed(4),money(q.ask)].join(' / '):'—';
 for(const r of ema?.recent||[])row('emaRows',[stamp(r.entry_time),r.expiry?r.expiry+' '+r.side:'—',quote(r.current),money(r.actual_fill),quote(r.alternative),r.state]);
 const obs=d.afternoon_comparison;

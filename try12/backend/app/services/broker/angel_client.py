@@ -9,34 +9,170 @@ Header reference (from official SmartAPI docs):
                      X-FeedToken:   <feed_token>   (market data calls)
 """
 import asyncio
+from collections import Counter, deque
 import logging
 import time
+import uuid
 import pyotp
 import httpx
 from datetime import datetime
 from typing import Optional
 
 from app.core.config import settings
+from .history_store import HistoryDeferred, HistoryRecoveryRequired, HistoryStore, history_key, rolling_delay
 
 logger = logging.getLogger(__name__)
 
 BASE_URL = "https://apiconnect.angelbroking.com"
 
-# getCandleData is rate limited (about 3 requests/s per key). Bursts get HTTP 403
-# "Access denied because of exceeding access rate", which used to send the
-# startup seed straight to its (often empty) DB fallback. Space the calls out and
-# retry that answer with backoff.
-HIST_MIN_INTERVAL_S = 0.4
-HIST_RETRY_DELAYS_S = (1.5, 3.0, 6.0, 12.0)
-_hist_lock = asyncio.Lock()
-_hist_last = 0.0
 
-# Only background option charts use the slower lane. Sleep outside the
-# shared HTTP lock so index and futures warm-up can proceed independently.
-OPTION_HISTORY_SPACING = 1.65
+class HistoryBudget:
+    """Local scheduling plus mandatory shared admission for the application client."""
+
+    def __init__(self, clock=time.monotonic, *, store):
+        self.store = store
+        self.snapshot = (0, 0)
+        self.publisher_task = None
+        self.next_publish = 0.
+        self.clock = clock
+        self.lock = asyncio.Lock()
+        self.requests = deque()
+        self.background = deque()
+        self.counts = Counter()
+        self.until = 0.
+        self.strikes = self.urgent = 0
+        self._paused = False
+
+    def delay(self, now, background):
+        for queue in (self.requests, self.background):
+            while queue and queue[0] <= now - 3600:
+                queue.popleft()
+        return max(0., self.until - now, rolling_delay(self.requests, self.background, now, background))
+
+    @property
+    def paused(self):
+        return self._paused
+
+    @paused.setter
+    def paused(self, paused):
+        """Never block the socket watchdog on Redis. Refresh only stale feed leases."""
+        changed = self._paused != paused
+        self._paused = paused
+        if not self.store or not settings.ANGEL_CLIENT_ID.strip():
+            return
+        if not changed and (not paused or self.clock() < self.next_publish):
+            return
+        self.next_publish = self.clock() + 10
+        previous = self.publisher_task
+        key = history_key(settings.ANGEL_CLIENT_ID)
+
+        async def publish():
+            if previous and not previous.done():
+                await previous
+            try:
+                await self.store.pause(key, paused)
+            except HistoryDeferred:
+                self.counts["pause_publish_failed"] += 1
+                logger.warning("Unable to publish historical feed pause")
+        self.publisher_task = asyncio.create_task(publish())
+
+    async def submit(self, send, background, *, key=None, research=False, prepare=None):
+        if self.store and not key:
+            raise HistoryDeferred("Missing historical client identity")
+        owner = uuid.uuid4().hex
+        deadline = self.clock() + 10
+        spacing_retries = 0
+        if not background:
+            self.urgent += 1
+        try:
+            while True:
+                async with self.lock:
+                    now = self.clock()
+                    if background and self.paused:
+                        self.counts["paused"] += 1
+                        raise HistoryDeferred("Market delivery interrupted")
+                    wait = 0. if self.store else self.delay(now, background)
+                    spacing_only = False
+                    if background and self.urgent:
+                        wait = max(wait, 1.)
+                    if self.store and not wait:
+                        try:
+                            admission = await self.store.reserve(key, background, owner)
+                        except HistoryRecoveryRequired:
+                            self.counts["recovery_required"] += 1
+                            raise
+                        except HistoryDeferred:
+                            self.counts["deferred"] += 1
+                            raise
+                        self.snapshot = admission.minute, admission.hour
+                        self.strikes = admission.strikes
+                        self.until = self.clock() + admission.cooldown
+                        wait = admission.wait
+                        spacing_only = admission.spacing_only
+                        if research and admission.cooldown > 0:
+                            self.counts["deferred"] += 1
+                            raise HistoryDeferred(f"History budget unavailable for {admission.cooldown:.1f}s")
+                    if wait <= 0:
+                        if not self.store:
+                            self.requests.append(now)
+                            if background:
+                                self.background.append(now)
+                        self.counts["background" if background else "priority"] += 1
+                        try:
+                            async with asyncio.timeout(25):
+                                if prepare:
+                                    await prepare()
+                                    if self.store:
+                                        await self.store.confirm(key, owner, background)
+                                resp = await send()
+                            rows = _history_rows(resp)
+                        except Exception:
+                            self.counts["errors"] += 1
+                            if self.store:
+                                await self.store.finish(key, owner)
+                            raise
+                        if rows is None:
+                            delay, retry_at = _option_delay(resp, self.strikes)
+                            self.strikes += 1
+                            self.counts["throttled"] += 1
+                            if self.store:
+                                delay = await self.store.finish(key, owner, delay=delay, retry_at=retry_at)
+                            else:
+                                delay = max(delay, retry_at - time.time())
+                            self.until = self.clock() + delay
+                            raise HistoryDeferred(f"History throttled for {delay:.1f}s")
+                        if self.store:
+                            await self.store.finish(key, owner, success=True)
+                        self.strikes = 0
+                        self.counts["success"] += 1
+                        return rows
+                    # A peer's completion moves the spacing window slightly past
+                    # our original deadline. Recheck admission, never replay HTTP.
+                    wake = (self.clock() if research else now) + wait
+                    if spacing_retries or wait > 10 or wake > deadline + 0.01:
+                        if (research and background and spacing_only and spacing_retries < 2
+                                and wait <= 10 and wake <= deadline + 1):
+                            spacing_retries += 1
+                            self.counts["research_spacing_retries"] += 1
+                        else:
+                            self.counts["deferred"] += 1
+                            raise HistoryDeferred(f"History budget unavailable for {wait:.1f}s")
+                await asyncio.sleep(wait)
+        finally:
+            if not background:
+                self.urgent -= 1
+
+    def status(self):
+        now = self.clock()
+        return dict(counts=dict(self.counts), paused=self.paused,
+                    cooldown_s=round(max(0., self.until - now), 2),
+                    scope="shared_at_last_check" if self.store else "local",
+                    last_minute=self.snapshot[0] if self.store else sum(t > now - 60 for t in self.requests),
+                    last_hour=self.snapshot[1] if self.store else sum(t > now - 3600 for t in self.requests))
+
+
+history_budget = HistoryBudget(store=HistoryStore())
 OPTION_HISTORY_BACKOFF = (65., 125., 245.)
-_option_ready_at = 0.0
-_option_lock = asyncio.Lock()
 
 
 def _option_delay(resp, attempt):
@@ -44,13 +180,13 @@ def _option_delay(resp, attempt):
     delay = OPTION_HISTORY_BACKOFF[min(attempt, len(OPTION_HISTORY_BACKOFF) - 1)]
     value = getattr(resp, "headers", {}).get("Retry-After", "").strip()
     if value.isdigit():
-        return max(delay, float(value))
+        return max(delay, float(value)), 0.
     if value:
         try:
-            return max(delay, parsedate_to_datetime(value).timestamp() - time.time())
+            return delay, parsedate_to_datetime(value).timestamp()
         except (ValueError, TypeError, OverflowError):
             pass
-    return delay
+    return delay, 0.
 
 
 # Session lifetime. AngelOne sessions last about 8 h; we treat one as expired at
@@ -61,12 +197,25 @@ SESSION_RENEW_AGE_S = 6 * 3600
 SESSION_CHECK_INTERVAL_S = 300
 
 
-def _rate_limited(resp) -> bool:
-    if resp.status_code == 429:
-        return True
-    return resp.status_code == 403 and "exceeding access rate" in (resp.text or "").lower()
+def _history_rows(resp):
+    """None means throttled. Only an explicit successful list can mean no candles."""
+    def limited(message):
+        return any(s in str(message).lower() for s in
+                   ("too many requests", "rate limit", "exceeding access rate"))
 
-# Common headers sent on every request
+    if resp.status_code == 429 or (resp.status_code == 403 and limited(resp.text)):
+        return None
+    resp.raise_for_status()
+    data = resp.json()
+    if data.get("status") is not True:
+        if limited(data.get("message")):
+            return None
+        raise ValueError("Unsuccessful historical candle response")
+    if not isinstance(data.get("data"), list):
+        raise ValueError("Missing historical candle list")
+    return data["data"]
+
+
 _BASE = {
     "Content-Type":       "application/json",
     "Accept":             "application/json",
@@ -146,7 +295,9 @@ _session = AngelSession()
 class AngelClient:
     """Async wrapper around AngelOne SmartAPI."""
 
-    def __init__(self):
+    def __init__(self, *, history_redis=None):
+        self._history = (HistoryBudget(store=HistoryStore(lambda: history_redis))
+                         if history_redis is not None else None)
         self._http: Optional[httpx.AsyncClient] = None
 
     async def _client(self) -> httpx.AsyncClient:
@@ -445,7 +596,8 @@ class AngelClient:
         interval: str,
         from_date: str,
         to_date: str,
-        *, option_chart: bool = False,
+        *, option_chart: bool = False, option_repair: bool = False,
+        research: bool = False,
     ) -> list[list]:
         """
         Fetch historical OHLC candles.
@@ -454,58 +606,45 @@ class AngelClient:
         from_date / to_date: "YYYY-MM-DD HH:MM"
         Returns: [[timestamp, open, high, low, close, volume], ...]
         """
-        await self.ensure_logged_in()
-        http = await self._client()
+        budget = self._history or history_budget
+        key = history_key(settings.ANGEL_CLIENT_ID) if budget.store else None
         body = {"exchange": exchange, "symboltoken": symbol_token, "interval": interval,
                 "fromdate": from_date, "todate": to_date}
-        if option_chart:
-            async with _option_lock:
-                resp = await self._chart_request(http, body)
-        else:
-            resp = await self._history_request(http, body)
-        resp.raise_for_status()
-        data = resp.json()
-        if not data.get("status"):
-            logger.warning("getCandleData: %s", data.get("message"))
-            return []
-        return data.get("data", []) or []
+        purpose = "research" if research else "chart" if option_chart else "option_repair" if option_repair else "anchor"
+        start = time.monotonic()
+        status = "not_sent"
 
-    async def _chart_request(self, http, body):
-        global _option_ready_at
-        for attempt in range(len(OPTION_HISTORY_BACKOFF) + 1):
-            wait = _option_ready_at - time.monotonic()
-            if wait > 0:
-                await asyncio.sleep(wait)
-            try:
-                resp = await self._history_request(http, body, retries=())
-            finally:
-                _option_ready_at = time.monotonic() + OPTION_HISTORY_SPACING
-            if not _rate_limited(resp):
-                return resp
-            delay = _option_delay(resp, attempt)
-            _option_ready_at = time.monotonic() + delay
-            logger.warning("Option history throttled for %s. Queue paused %.1fs",
-                           body["symboltoken"], delay)
-        return resp
+        async def prepare():
+            nonlocal http
+            await self.ensure_logged_in()
+            http = await self._client()
 
-    async def _history_request(self, http, body, retries=HIST_RETRY_DELAYS_S):
-        global _hist_last
-        exchange, symbol_token = body["exchange"], body["symboltoken"]
-        for attempt in range(len(retries) + 1):
-            async with _hist_lock:                      # one at a time, spaced out
-                wait = HIST_MIN_INTERVAL_S - (time.monotonic() - _hist_last)
-                if wait > 0:
-                    await asyncio.sleep(wait)
-                resp = await http.post("/rest/secure/angelbroking/historical/v1/getCandleData",
-                                       json=body, headers=_session.auth_headers)
-                _hist_last = time.monotonic()
-            if not _rate_limited(resp) or attempt == len(retries):
-                break
-            delay = retries[attempt]
-            logger.info("getCandleData rate-limited (%s %s) — retry %d after %.1fs",
-                        exchange, symbol_token, attempt + 1, delay)
-            await asyncio.sleep(delay)
-        return resp
+        http = None
+
+        async def send():
+            nonlocal status
+            headers = _session.auth_headers
+            if key and (history_key(headers["X-ClientCode"]) != key or history_key(_session.client_code) != key):
+                raise HistoryDeferred("Historical session identity changed")
+            status = "transport_error"
+            resp = await http.post("/rest/secure/angelbroking/historical/v1/getCandleData",
+                                   json=body, headers=headers)
+            status = resp.status_code
+            return resp
+
+        outcome = "error"
+        try:
+            rows = await budget.submit(send, option_chart or option_repair or research,
+                                       key=key, research=research, prepare=prepare)
+            outcome = "success"
+            return rows
+        except HistoryDeferred as exc:
+            outcome = str(exc)
+            raise
+        finally:
+            logger.info("getCandleData %s %s %s %s..%s HTTP=%s result=%s elapsed=%.3fs",
+                        purpose, exchange, symbol_token, from_date, to_date, status, outcome,
+                        time.monotonic() - start)
 
     async def get_ltp(self, exchange: str, symbol_token: str, trading_symbol: str = "") -> dict:
         """LTP for a single symbol (REST fallback when WebSocket is down)."""

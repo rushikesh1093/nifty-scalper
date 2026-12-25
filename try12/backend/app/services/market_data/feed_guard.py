@@ -1,8 +1,8 @@
 """Monitor each required feed independently, including a completely silent open."""
-import math
 import time
 from datetime import datetime
 
+from app.services.market_data.admission import rejection
 from app.services.market_data.timestamps import IST
 from app.services.market_data.prev_session import SESSION_OPEN, SESSION_CLOSE
 
@@ -13,12 +13,36 @@ class FeedGuard:
         self.recoveries = 0
         self.active_date = self.silent_retry = self.session_date = None
         self.expected = {}
+        self.watermarks = {}
+        self.rejections = {}
         self.outages = {}
         self.recent = []
+        self.generation = 0
+        self.last_close_s = self.last_reason = None
+        self.last_binary = self.last_frame = self.last_ping = self.last_pong = None
         self.reset()
+
+    def connected(self):
+        self.generation += 1
+        self.last_binary = self.last_frame = self.last_ping = self.last_pong = None
+        self.reset()
+        # A successful handshake alone doesn't prove resumed delivery.
+        local = datetime.now(IST)
+        if self.in_session(local):
+            self.stale = bool(self.expected)
+
+    def frame(self, message):
+        # Arrival is independent of clock admission. A pong isn't market data.
+        self.last_frame = time.monotonic()
+        if isinstance(message, bytes):
+            self.last_binary = self.last_frame
+        elif message == "pong":
+            self.last_pong = self.last_frame
 
     def configure(self, anchors):
         self.expected = {str(t): (name, exchange) for t, name, exchange in anchors}
+        self.watermarks.clear()
+        self.rejections.clear()
         self.reset()
 
     def reset(self):
@@ -46,10 +70,15 @@ class FeedGuard:
         spot = self.expected.get(key, ("", "NSE"))[1] == "NSE"
         if spot:
             self.lag_ms = round(lag)
-        if lag < 0:
-            self.future[key] = time.monotonic()
+        previous, exchange = self.watermarks.get(key, (None, 0))
+        reason = rejection(local, tick.exchange_ts, tick.ltp, previous, exchange)
+        if reason:
+            self.rejections[reason] = self.rejections.get(reason, 0) + 1
+            if reason == "future":
+                self.future[key] = time.monotonic()
             return
-        if not math.isfinite(tick.ltp) or tick.ltp <= 0 or lag >= 86400000:
+        self.watermarks[key] = local, tick.exchange_ts
+        if lag >= 86400000:
             return
         self.active_date = local.date()
         if lag <= 5000:
@@ -60,7 +89,7 @@ class FeedGuard:
                 self.last_good = now
             if key in self.outages:
                 self._finish(key, local, "restored")
-            self.stale = bool(self.outages)
+            self.stale = bool(self.outages or self.expected.keys() - self.good.keys())
 
     def _finish(self, key, local, outcome):
         start = self.outages.pop(key)
@@ -86,17 +115,21 @@ class FeedGuard:
         if not keys:
             self.stale = now - self.started >= 10
             return False
-        retry = False
+        # Fast recovery only after a valid spot on this connection. Retain
+        # individual stream thresholds and the existing reconnect budget.
+        silence = (now - self.last_binary if self.last_binary is not None
+                   and self.last_good is not None else 0)
+        retry = silence >= 5
         for key in keys:
             age = now - self.good.get(key, self.started)
             self.ages[key] = round(age, 2)
             # Futures trade less frequently than cash index updates.
             warn, limit = (10, 20) if self.expected.get(key, ("", "NSE"))[1] == "NSE" else (30, 60)
-            if age >= warn:
+            if age >= warn or (silence >= 3 and age >= 3):
                 self.outages.setdefault(key, local)
             if age >= limit and now - self.future.get(key, -100) > 5:
                 retry = True
-        self.stale = bool(self.outages)
+        self.stale = bool(self.outages or self.expected.keys() - self.good.keys())
         if not retry or self.recycling:
             return False
         silent = self.active_date != local.date()
@@ -108,13 +141,24 @@ class FeedGuard:
         if silent:
             self.silent_retry = local.date()
         self.restarts.append(now)
+        self.last_reason = "binary_silence" if silence >= 5 else "required_stream"
         self.recoveries += 1
         self.recycling = True
         return True
 
     def status(self):
+        now = time.monotonic()
+        def elapsed(stamp):
+            return None if stamp is None else round(now - stamp, 3)
+
         age = None if self.last_good is None else round(time.monotonic() - self.last_good, 2)
         return dict(stale=self.stale, last_spot_lag_ms=self.lag_ms,
+                    rejected=dict(self.rejections),
+                    generation=self.generation, last_reconnect_reason=self.last_reason,
+                    last_close_s=self.last_close_s, frame_age_s=elapsed(self.last_frame),
+                    binary_age_s=elapsed(self.last_binary), ping_age_s=elapsed(self.last_ping),
+                    pong_age_s=elapsed(self.last_pong),
+                    awaiting_streams=sorted(self.expected.keys() - self.good.keys()),
                     seconds_since_good_spot=age, reconnect_requests=self.recoveries,
                     streams={t: dict(symbol=name, age_s=self.ages.get(t), lag_ms=self.lags.get(t),
                                      stale_since=self.outages[t].isoformat() if t in self.outages else None)

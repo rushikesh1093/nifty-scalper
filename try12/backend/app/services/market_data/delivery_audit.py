@@ -4,6 +4,8 @@ from datetime import datetime, timedelta
 
 from app.core.trading_params import TradingParams
 from app.services.market_data.timestamps import IST
+from app.services.market_data.candle_quality import GAP_SECONDS
+from app.services.market_data.entry_health import blocks_live_feed as blocks_live_feed
 from app.services.market_data.prev_session import SESSION_OPEN, SESSION_CLOSE
 from app.services.trading.fills import tick_age_seconds
 
@@ -22,15 +24,6 @@ def fresh_quote(row, now):
         return False
 
 
-def blocks_live_feed(recovery):
-    """Only a known comparison-only HTTP error may be isolated from live health."""
-    return any(v.get("error") and (
-        v["error"] != "HTTPStatusError" or v.get("missing") != 0
-        or v.get("comparison_only") is not True
-        or v.get("http_status") not in (408, 429, 500, 502, 503, 504)
-    ) for v in recovery.values())
-
-
 class DeliveryAudit:
     def __init__(self):
         self.failed_since = {}
@@ -47,7 +40,7 @@ class DeliveryAudit:
     def observe(self, token, previous, current):
         # A delivery interruption can damage both boundary bars even if neither
         # is absent. Queue those minutes for a read-only broker comparison.
-        if (current - previous).total_seconds() < 10:
+        if (current - previous).total_seconds() < GAP_SECONDS:
             return
         left, right = previous.astimezone(IST), current.astimezone(IST)
         if left.date() != right.date() or left.weekday() >= 5:

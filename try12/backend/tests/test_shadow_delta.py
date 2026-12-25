@@ -63,6 +63,9 @@ def test_entry(runtime_ctx, sqlite_db, monkeypatch, fake_redis, side, case):
             saved = (await db.scalars(select(shadow.StrategySignal))).one()
             report = (await shadow.audit(db))["ema_delta_comparison"]
         assert shadow.DELTA_KEY not in signal.indicators
+        assert report["nifty_positions"] == int(case != "other")
+        assert report["unrecorded"] == int(case in ("control", "broken"))
+        assert report["unavailable"] == 0
         assert shadow.DELTA_KEY not in pos.entry_indicators
         assert pos.signal_id == saved.id and pos.strike == saved.suggested_strike
         if case != "other":

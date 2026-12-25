@@ -20,7 +20,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.db.base import AsyncSessionLocal
 from app.db.models.instrument import Instrument, InstrumentType
-from app.services.broker.angel_client import angel_client
+from app.services.broker.angel_client import angel_client, history_budget
 from app.services.broker.instrument_sync import sync_instruments, get_active_expiries, get_option_tokens
 from app.services.cache.redis_client import redis_cache
 from app.runtime.context import trading_day
@@ -28,6 +28,7 @@ from app.services.market_data.feed import market_feed, TickData
 from app.services.market_data.tick_writer import tick_writer
 from app.services.market_data.tick_publisher import TickPublisher
 from app.services.market_data.clock_health import ClockHealth
+from app.services.market_data.admission import rejection
 from app.services.market_data.delivery_audit import DeliveryAudit
 
 from app.services.market_data.prev_session import SESSION_OPEN, SESSION_CLOSE
@@ -141,6 +142,28 @@ async def _read_session_rows(token, start, end):
         return rows
 
 
+def _verified_cache_times(cached, db, slots):
+    """Confirm settled bars by value. Never overwrite a conflicting live bar."""
+    seen = set()
+    for row in cached:
+        stamp = try_normalize_candle_timestamp(row.get("timestamp"))
+        if stamp not in slots:
+            continue
+        if stamp in seen:
+            raise RuntimeError("Duplicate settled candle in cache")
+        seen.add(stamp)
+        if stamp not in db:
+            # Insertion/readback must establish the authoritative row first.
+            continue
+        expected = db[stamp]
+        if (row.get("token", expected["token"]) != expected["token"]
+                or not _valid_bar(row)
+                or any(float(row.get(k) or 0) != float(expected[k])
+                       for k in ("open", "high", "low", "close", "volume"))):
+            raise RuntimeError(f"Cache candle conflict at {stamp.isoformat()}")
+    return seen
+
+
 async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_size=1, expected=None,
                                   option=False, audit=None, status=None):
     """Recover closed session holes. Never interpolate, replace a bar or emit a tick."""
@@ -162,6 +185,9 @@ async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_siz
     if not db:
         if status is not None:
             status["waiting_for_anchor"] = True
+            status["missing"] = None
+            status["unconfirmed"] = 0
+            status["pending_tail"] = None
         if expected:
             raise ValueError("No live session anchor")
         return 0
@@ -169,6 +195,8 @@ async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_siz
     # never turn into a synthetic stream driven by history alone.
     if status is not None:
         status.pop("waiting_for_anchor", None)
+        status["pending_tail"] = (max(0, int((end - max(db)).total_seconds() // 60))
+                                  if not option and local.time() < SESSION_CLOSE else 0)
     if option:
         start = max(start, min(db))
     if option or local.time() < SESSION_CLOSE:
@@ -180,7 +208,7 @@ async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_siz
     if expected is not None and missing != expected:
         raise ValueError("Session gaps changed")
     cached = await redis_cache.get_candles(token, "ONE_MINUTE", 500)
-    cache_times = {try_normalize_candle_timestamp(c.get("timestamp")) for c in cached}
+    cache_times = _verified_cache_times(cached, db, slots)
     if audit is not None:
         # Queued late messages can arrive continuously. Even without a pause in
         # receipt time the candles on both edges of a missing run can be partial.
@@ -198,6 +226,7 @@ async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_siz
     if requested:
         candles = await angel_client.get_candle_data(
             exchange=exchange, symbol_token=history_token, interval="ONE_MINUTE",
+            option_repair=option,
             from_date=min(requested).strftime("%Y-%m-%d %H:%M"),
             to_date=max(requested).strftime("%Y-%m-%d %H:%M"))
         verified = {}
@@ -243,13 +272,20 @@ async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_siz
             if not await fill_ohlc_gaps([verified[t] for t in sorted(missing)], exchange):
                 raise RuntimeError("Candle insertion failed")
             db = await _read_session_rows(token, start, end)
-    absent = slots - cache_times
-    if slots - db.keys() or any(not _valid_bar(db[t]) for t in absent):
+    if slots - db.keys() or any(not _valid_bar(db[t]) or db[t]["symbol"] != symbol for t in slots):
         raise RuntimeError("Unverified candle after database readback")
+    for t in missing:
+        if any(db[t][k] != verified[t][k] for k in ("open", "high", "low", "close", "volume")):
+            # A concurrent writer may have won the insert. Preserve its values
+            # and require reconciliation before reporting successful recovery.
+            if audit is not None:
+                audit.add(t)
+            raise RuntimeError(f"Concurrent candle conflict at {t.isoformat()}")
+    absent = slots - _verified_cache_times(cached, db, slots)
     if absent:
         await redis_cache.merge_history(token, [db[t] for t in sorted(absent)])
         check = await redis_cache.get_candles(token, "ONE_MINUTE", 500)
-        if slots - {try_normalize_candle_timestamp(c.get("timestamp")) for c in check}:
+        if slots - _verified_cache_times(check, db, slots):
             raise RuntimeError("Cache recovery incomplete")
     if status is not None:
         status["missing"] = len(unresolved)
@@ -301,6 +337,10 @@ class MarketManager:
     async def startup(self):
         """Full startup sequence. Called from FastAPI lifespan."""
         logger.info("=== MarketManager startup ===")
+        # Collect host evidence even when broker initialization fails or stalls.
+        if self._clock_task is None or self._clock_task.done():
+            self.clock.begin(settings.LOG_DIR)
+            self._clock_task = asyncio.create_task(self.clock.monitor(market_feed.guard.status))
 
         # 0. Pre-flight: verify credentials are configured
         if not settings.angel_credentials_configured:
@@ -381,18 +421,21 @@ class MarketManager:
         # 9. Start WebSocket feed
         anchors = spot_tokens + [(token, symbol, "NFO") for token, symbol, _ in fut_tokens]
         market_feed.guard.configure(anchors)
-        self._clock_task = asyncio.create_task(self.clock.monitor())
+        self.clock.track(anchors)
         self.publisher.start()
         await market_feed.start()
         self._watch_task = asyncio.create_task(self._follow_spot())
         self._repair_task = asyncio.create_task(self._repair_minutes(anchors))
         self._option_repair_task = asyncio.create_task(self._repair_options())
+        logger.info("=== MarketManager startup complete ===")
 
     async def _repair_options(self):
         # One rotating contract per pass. The broker history limiter is shared
         # with seeding. Keep this work independent of the live reader and indices.
         while True:
             await asyncio.sleep(4)
+            if history_budget.paused or history_budget.until > history_budget.clock():
+                continue
             now = datetime.now(IST)
             until = datetime.combine(now.date(), SESSION_CLOSE, IST) + timedelta(minutes=20)
             if now.weekday() >= 5 or now.time() < SESSION_OPEN or now > until:
@@ -430,8 +473,6 @@ class MarketManager:
         if count:
             logger.info("Confirmed %d recovered minutes for %s", count, symbol)
 
-
-        logger.info("=== MarketManager startup complete ===")
 
     async def _seed_option_history(self, watchlist) -> None:
         try:
@@ -499,11 +540,9 @@ class MarketManager:
         # raw audit stream without letting them replace newer prices in Redis.
         self.clock.record(tick)
         previous, exchanged = self._published.get(tick.token, (tick.received_at, 0))
-        if (not math.isfinite(tick.ltp) or tick.ltp <= 0
-                or tick.received_at < previous
-                or (tick.exchange_ts and (tick.exchange_ts < exchanged
-                    or tick.exchange_ts > tick.received_at.timestamp() * 1000))):
-            if tick.exchange_ts and tick.exchange_ts > tick.received_at.timestamp() * 1000:
+        reason = rejection(tick.received_at, tick.exchange_ts, tick.ltp, previous, exchanged)
+        if reason:
+            if reason == "future":
                 self.future_quotes += 1
             self.cache_rejections += 1
             await tick_writer.push(tick)
@@ -705,6 +744,10 @@ class MarketManager:
         logger.info("Seeding historical OHLC for %d tokens...", len(watchlist))
         failed = []
         for token, symbol in watchlist:
+            # Keep the single background seeder asleep during endpoint-wide
+            # backoff rather than dropping the entire remaining chart queue.
+            while history_budget.until > history_budget.clock() or history_budget.paused:
+                await asyncio.sleep(min(10., max(1., history_budget.until - history_budget.clock())))
             try:
                 await self._seed_one_token(token, symbol, from_dt, to_dt)
             except Exception as exc:

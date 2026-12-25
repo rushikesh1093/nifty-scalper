@@ -98,6 +98,8 @@ def test_stalled_socket_cooldown_and_session_boundaries(monkeypatch):
     elapsed = 52
     assert not guard.should_recycle() and guard.stale
     guard.observe(tick(2))
+    assert guard.stale  # older than the accepted exchange stamp at lag=1
+    guard.observe(tick(0))
     assert not guard.stale
     elapsed = 73
     assert guard.should_recycle()
@@ -258,7 +260,11 @@ def test_watchdog_reopens_and_resubscribes_without_login(monkeypatch):
             return True
 
         monkeypatch.setattr(feed.guard, "should_recycle", stall)
-        monkeypatch.setattr(mod.websockets, "connect", lambda *a, **kw: Socket())
+        def connect(*args, **kwargs):
+            assert kwargs["close_timeout"] == 1
+            return Socket()
+        monkeypatch.setattr(mod.websockets, "connect", connect)
+        monkeypatch.setattr(mod, "history_budget", SimpleNamespace(paused=False))
         await asyncio.wait_for(feed._connect_loop(), 5)
         assert len(sockets) == 2 and feed._ws is None and feed._hb_task.done()
         assert sockets[0].sent[0]["params"] == sockets[1].sent[0]["params"]

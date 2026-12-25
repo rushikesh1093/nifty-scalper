@@ -131,6 +131,7 @@ async def test_option_gap_only_between_persisted_bars(ohlc_db, monkeypatch):
     kwargs = dict(exchange="NFO", lot_size=65, option=True)
     assert await mm.recover_session_minutes(token, symbol, at, **kwargs) == 1
     assert get.await_args.kwargs["from_date"] == get.await_args.kwargs["to_date"]
+    assert get.await_args.kwargs["option_repair"] is True
     assert live[-1]["volume"] == 195
     assert await mm.recover_session_minutes(token, symbol, at, **kwargs) == 0
     get.assert_awaited_once()

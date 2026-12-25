@@ -70,9 +70,21 @@ function render(){
  case 5:table('Worker health','Backend '+(d.health??'unknown')+' / '+(d.subscriptions??'—')+' subscriptions / '+q.mode+'. Evaluations reset daily.',['Worker','Latest cycle','Evaluations','Guards'],books.map(k=>[k,stamp(d.books[k]?.cycle),d.books[k]?.evaluated,d.books[k]?(d.books[k].guards.join(' · ')||'Clear'):'Unavailable']));
  table('Weekday checks','Scheduled in IST. Missing checks are never backfilled as healthy.',['Time','Check','Observed','Outcome'],d.schedule.map(r=>[r.slot,r.task,stamp(r.check?.at),r.check?(r.check.alerts.join(' / ')||'Clear'):'Unobserved']));break;
  case 6:table('Today','Current session in IST. A report is saved at 15:35 on weekdays.',['Account','Signals','Entries','Open','Net','Drawdown'],Object.entries(d.today).map(([k,b])=>[k,b.signals,b.metrics.entries,b.metrics.open,rs(b.metrics.net),rs(b.metrics.drawdown)]));
- table('Report archive','Open a report to inspect positions, fees, rejected signals and reconciliation checks.',['Day','Validation','Report'],[...d.reports].reverse().map(r=>[r.day,r.eligible?'Included':'Excluded',link('Open JSON','/report/'+r.day)]),'No weekday reports saved yet.');break;
+ table('Report archive','Open a report for positions, fees and integrity checks.',['Day','Validation','Exclusion reasons','Report'],[...d.reports].reverse().map(r=>[r.day,r.eligible?'Included':'Excluded',r.reasons?.join(' / ')||'—',link('Open JSON','/report/'+r.day)]),'No weekday reports saved yet.');break;
  case 8:{
  const w=d.writer,c=d.coverage;
+ const {clock={},delivery={},history_budget:budget={}}=d.diagnostics||{};
+ const dayClock=clock.daily||{}, slots=dayClock.checks||{};
+ table('Paper entry checks','Clock recovery requires three healthy readings over about one minute. Exits remain active.',
+ ['Data gate','Healthy checks','Sync age (s)','08:45 IST','09:00 IST','09:10 IST','Journal'],
+ [[d.diagnostics?.entry_block===null?'Clear':d.diagnostics?.entry_block??'Unknown',
+ clock.readiness?.healthy_checks,clock.sync_age_s,slots['08:45'],slots['09:00'],slots['09:10'],
+ clock.journal_error??(dayClock.samples!=null?dayClock.samples+' session samples':'Awaiting sample')]]);
+ table('Clock and feed time','Estimated seconds between observations. These times exclude other entry checks.',
+ ['State','Seconds'],[...Object.entries(dayClock.seconds||{}),['Unobserved',dayClock.unknown_s]]);
+ table('Feed and candle history','Tick counts cover the last 60 seconds. Request counts cover the backend process.',
+ ['Clock offset (ms)','Future / total ticks','Subsecond future / total','Binary age (s)','Pong age (s)','History calls (1 min / 1 h)','Throttles','Cooldown (s)'],
+ [[clock.offset_ms,[clock.future_60s,clock.ticks_60s].join(' / '),[clock.subsecond_future_60s,clock.subsecond_60s].join(' / '),delivery.binary_age_s,delivery.pong_age_s,[budget.last_minute,budget.last_hour].join(' / '),budget.counts?.throttled??0,budget.cooldown_s]]);
  table('Market data integrity','Counters cover this backend process. A sent subscription still needs a fresh quote.',
  ['Check','Observed','Interpretation'],[
  ['Writer',w?(w.running?'Running':'Stopped'):'Unknown',w?.commit_uncertain?'Reconcile last transaction':'Database persistence'],

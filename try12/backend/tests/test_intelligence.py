@@ -93,6 +93,8 @@ def parts(now):
             "session_valid": True,
             "redis": "ok",
             "subscriptions": 173,
+            "clock": {"state": "observed", "warning": False},
+            "delivery": {"stale": False},
         },
         "monitor": {
             "updated": now.isoformat(),
@@ -190,6 +192,8 @@ def test_full_day_and_http(root, monkeypatch):
     monkeypatch.setattr(c, "EXPECTED_CONTRACTS", 1)
     start = AT.replace(hour=9, minute=15)
     with closing(c.connect(root)) as db:
+        for i in range(375):
+            c.capture_integrity(db, start + timedelta(minutes=i), parts(AT)["health"])
         record(
             db,
             [

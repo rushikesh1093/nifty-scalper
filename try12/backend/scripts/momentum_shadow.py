@@ -230,11 +230,12 @@ async def audit(db):
         s.id: s.indicators[DELTA_KEY] for s in signals
         if s.strategy_name == EMA and DELTA_KEY in (s.indicators or {})
     }
+    ema_positions = [p for p in positions if p.strategy_name == EMA and p.underlying == "NIFTY"]
     comparisons = [
         dict(position_id=p.id, entry_time=p.entry_time.replace(tzinfo=timezone.utc)
              if p.entry_time.tzinfo is None else p.entry_time, actual_fill=p.actual_entry,
              **observations[p.signal_id])
-        for p in positions if p.strategy_name == EMA and p.signal_id in observations
+        for p in ema_positions if p.signal_id in observations
     ]
     extra = [
         p for p in positions if (p.entry_indicators or {}).get("momentum_fallback")
@@ -242,6 +243,9 @@ async def audit(db):
     return {
         "attempts": len(attempts),
         "ema_delta_comparison": {
+            "nifty_positions": len(ema_positions),
+            "unrecorded": len(ema_positions) - len(comparisons),
+            "unavailable": sum(r["state"] == "unavailable" for r in comparisons),
             "recorded": len(comparisons),
             "different": sum(r["state"] == "different" for r in comparisons),
             "recent": comparisons[:20],

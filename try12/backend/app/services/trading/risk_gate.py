@@ -336,6 +336,20 @@ async def _evidence_refusal(db, signal, p_) -> Optional[GateDecision]:
     return None
 
 
+async def _entry_refusal():
+    probe = ctx().entry_health
+    if probe is None:
+        return None
+    try:
+        reason = await asyncio.wait_for(probe(), timeout=1.0)
+    except Exception:
+        reason = "health_unavailable"
+    if reason is None:
+        return None
+    return _no(Stage.RISK_GATE, ReasonCode.FEED_UNAVAILABLE,
+               f"Paper entry paused ({reason})", health_reason=reason)
+
+
 async def _pre_selection(db, signal, regime_state) -> GateDecision:
     from app.services.trading.mode_manager import mode_manager
     from app.services.trading.strategy_orchestrator import strategy_orchestrator
@@ -363,6 +377,10 @@ async def _pre_selection(db, signal, regime_state) -> GateDecision:
     halted, why = await mode_manager.kill_switch_state()
     if halted:
         return _no(Stage.RISK_GATE, ReasonCode.KILL_SWITCH, f"Kill switch active: {why}")
+
+    refused = await _entry_refusal()
+    if refused is not None:
+        return refused
 
     # 2a. evidence gates (docs/EVIDENCE_GATES.md)
     refused = await _evidence_refusal(db, signal, p_)
@@ -698,6 +716,10 @@ async def enter(db, *, run_id: str, trading_day: date, capital_used: float,
             if halted:
                 await db.rollback()
                 return _no(Stage.RISK_GATE, ReasonCode.KILL_SWITCH, f"Paused during selection: {why}")
+        refused = await _entry_refusal()
+        if refused is not None:
+            await db.rollback()
+            return refused
         result = await insert(db)
         await db.commit()                         # releases the advisory lock
         return GateDecision(allowed=True, stage=Stage.ENTRY, code=None, reason="", result=result)

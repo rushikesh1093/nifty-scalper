@@ -145,14 +145,32 @@ def matching(row):
     )
 
 
+async def read_entry_block(client):
+    response = await client.get("http://127.0.0.1:8000/health/entry")
+    response.raise_for_status()
+    payload = response.json()
+    if isinstance(payload, dict) and "reason" in payload:
+        if payload.get("allowed") is True and payload["reason"] is None:
+            return None
+        if payload.get("allowed") is False and isinstance(payload["reason"], str) and payload["reason"]:
+            return payload["reason"]
+    return "health_unavailable"
+
+
+async def trial_entry_block():
+    # Probe the primary at both entry gates. A dashboard poll cannot grant entry.
+    async with httpx.AsyncClient(timeout=.8, trust_env=False) as client:
+        return await read_entry_block(client)
+
+
 class Control(DbRunControl):
     def __init__(self, factory):
         super().__init__(factory)
-        self.last_ok = 0
+        self.worker_ok = None
 
     async def persisted_halt(self):
-        if time.monotonic() - self.last_ok > 25:
-            return True, "Primary feed unavailable"
+        if self.worker_ok is None or time.monotonic() - self.worker_ok > 25:
+            return True, "Trial worker unavailable"
         try:
             async with source() as db:
                 row = await db.get(TradingConfig, 1)
@@ -214,6 +232,7 @@ async def prepare(factory):
             market=Market(redis_cache),
             instruments=Instruments(),
             control=Control(factory),
+            entry_health=trial_entry_block,
         ), datetime.fromisoformat(since)
 
 
@@ -264,17 +283,7 @@ async def refresh(app, rc, since):
     async with httpx.AsyncClient(timeout=3, trust_env=False) as client:
         while True:
             try:
-                health = (await client.get("http://127.0.0.1:8000/health")).json()
-                if (
-                    health.get("status") == "ok"
-                    and health.get("feed_connected")
-                    and health.get("session_valid")
-                    and health.get("redis") == "ok"
-                ):
-                    rc.control.last_ok = time.monotonic()
-                else:
-                    rc.control.last_ok = 0
-                halted, reason = await rc.control.persisted_halt()
+                block = await read_entry_block(client)
                 async with source() as db:
                     main = await summary(db, since)
                 async with rc.sessions() as db:
@@ -286,9 +295,12 @@ async def refresh(app, rc, since):
                     pe.paper_engine._monitor_task,
                 ]
                 if any(t is None or t.done() for t in tasks):
-                    rc.control.last_ok = 0
                     raise RuntimeError("Worker loop stopped")
+                rc.control.worker_ok = time.monotonic()
+                halted, reason = await rc.control.persisted_halt()
                 state = reason if halted else "Monitoring"
+                if not halted and block:
+                    state = f"Paper entry paused ({block})"
                 if not halted and not sr.session_window_open(
                     now, settings.SESSION_START_IST, settings.SESSION_END_IST
                 ):
@@ -302,7 +314,7 @@ async def refresh(app, rc, since):
                     "pid": os.getpid(),
                 }
             except Exception:
-                rc.control.last_ok = 0
+                rc.control.worker_ok = None
                 log.exception("Comparison refresh failed")
                 app.state.status = {
                     "state": "Comparison unavailable - new entries paused"

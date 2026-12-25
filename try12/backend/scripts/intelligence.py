@@ -24,6 +24,7 @@ from sqlalchemy import select
 from app.core.config import settings
 from app.db.models.paper_trade import PaperPosition
 from app.services.market_data.data_health import in_session
+from app.services.market_data.candle_quality import afternoon_gaps
 from app.services.market_data.timestamps import IST
 from app.services.trading.session_times import entry_cutoff
 from app.services.trading.signal_diagnostics import session_window_open
@@ -289,6 +290,12 @@ def health(parts, books, cap, now):
         issues.append("Check Windows time synchronization or drift")
     if clock.get("future_warning"):
         issues.append("Future timestamps rejected in the last minute")
+    if clock.get("journal_error"):
+        issues.append("Clock evidence could not be saved")
+    if (clock.get("daily") or {}).get("invalid_records"):
+        issues.append("Clock journal contains unreadable samples")
+    if any(v == "missed" for v in (clock.get("daily") or {}).get("checks", {}).values()):
+        issues.append("Pre-market clock evidence incomplete")
     if publisher.get("pressure") or publisher.get("degraded"):
         issues.append("Quote publisher under pressure")
     if (h.get("delivery") or {}).get("stale"):
@@ -521,14 +528,89 @@ def validation_reasons(report, issues, checks, coverage):
 
 
 def diagnostics(h):
-    return {k: h.get(k) for k in ("clock", "delivery", "publisher",
-                                   "minute_recovery", "delivery_audit") if h.get(k)}
+    result = {k: h.get(k) for k in ("clock", "delivery", "publisher", "history_budget",
+                                     "minute_recovery", "delivery_audit") if h.get(k)}
+    result["spot_gaps"] = (h.get("writer") or {}).get("spot_gaps", [])
+    result["entry_block"] = h.get("entry_block", "unknown")
+    return result
+
+
+def capture_integrity(db, now, evidence):
+    """Keep short incidents between scheduled checks, including across restarts."""
+    # Include the last candle published after the close. A comparison or
+    # recovery later in the day cannot certify uninterrupted tick delivery.
+    for gap in evidence.get("spot_gaps", []):
+        if gap["minute"][:10] == str(now.date()):
+            db.execute("INSERT OR IGNORE INTO spot_candle_gaps VALUES(?,?,?,?)",
+                       (str(now.date()), gap["token"], gap["minute"], json.dumps(gap, allow_nan=False)))
+    if not in_session(now):
+        return
+    clock = evidence.get("clock") or {}
+    delivery = evidence.get("delivery") or {}
+    faults = []
+    if clock.get("state") != "observed" or clock.get("warning") or clock.get("stale"):
+        faults.append("Clock unverified or drifting")
+    if clock.get("future_warning"):
+        faults.append("Future tick burst")
+    if clock.get("journal_error"):
+        faults.append("Clock evidence write failure")
+    if clock.get("wall_step_ms") is not None:
+        faults.append("Host clock step")
+    if not delivery or delivery.get("stale") or delivery.get("awaiting_streams"):
+        faults.append("Required streams unverified")
+    payload = dict(clock=clock, faults=faults, binary_age_s=delivery.get("binary_age_s"),
+                   generation=delivery.get("generation"), history=evidence.get("history_budget"))
+    db.execute("INSERT OR IGNORE INTO integrity_samples VALUES(?,?,?)",
+               (str(now.date()), now.timestamp(), json.dumps(payload, allow_nan=False)))
+
+
+def integrity_summary(db, now, evidence):
+    start = now.replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
+    end = start + 375 * 60
+    last, gap, samples = start, 0, 0
+    faults = {}
+    for at, body in db.execute("SELECT at,evidence FROM integrity_samples WHERE day=? ORDER BY at",
+                               (str(now.date()),)):
+        gap = max(gap, at - last)
+        last = at
+        samples += 1
+        for reason in json.loads(body)["faults"]:
+            faults.setdefault(reason, datetime.fromtimestamp(at, IST).isoformat())
+    gap = max(gap, end - last)
+    if gap > 120:
+        faults["Integrity monitoring gap over 120 seconds"] = None
+    for row in (evidence.get("delivery") or {}).get("outages", []):
+        if row.get("start", "").startswith(str(now.date())):
+            faults.setdefault("Required stream outage", row["start"])
+    gaps = [json.loads(row[0]) for row in db.execute(
+        "SELECT evidence FROM spot_candle_gaps WHERE day=? ORDER BY minute,token", (str(now.date()),))]
+    if gaps:
+        faults["Intraminute spot delivery gap"] = min(g["gap_start"] for g in gaps)
+    return dict(samples=samples, longest_gap_s=round(gap, 3), first_faults=faults, spot_gaps=gaps)
+
+
+def affected_setups(report, gaps):
+    """NIFTY afternoon signal inputs, independent of contract execution gaps."""
+    minutes = {local(g["minute"]) for g in gaps if g["token"] == SPOTS["NIFTY"]}
+    affected = []
+    for book, data in report.items():
+        for trade in data["trades"]:
+            if trade.get("strategy") != "AFTERNOON_CONTINUATION":
+                continue
+            source = (trade.get("sizing") or {}).get("source_minute")
+            if not source:
+                continue
+            overlap = afternoon_gaps(local(source), minutes)
+            if overlap:
+                affected.append(dict(book=book, trade=trade["id"], source_minute=source, gaps=overlap))
+    return affected
 
 
 def archive(db, now, data, issues, cap, evidence=None):
     day = str(now.date())
     hm = now.strftime("%H:%M")
     if now.weekday() < 5:
+        capture_integrity(db, now, evidence or {})
         for slot in SLOTS:
             due = now.replace(
                 hour=int(slot[:2]), minute=int(slot[3:]), second=0, microsecond=0
@@ -551,6 +633,16 @@ def archive(db, now, data, issues, cap, evidence=None):
             }
             coverage = session_coverage(db, now, report)
             reasons = validation_reasons(report, issues, checks, coverage)
+            integrity = integrity_summary(db, now, evidence or {})
+            daily_clock = ((evidence or {}).get("clock") or {}).get("daily") or {}
+            if daily_clock.get("day") == day:
+                integrity["clock_monitoring"] = daily_clock
+                if any(v != "ok" for v in daily_clock["checks"].values()):
+                    reasons.append("Pre-market clock checks incomplete or unhealthy")
+                if daily_clock.get("unknown_s", 0) > 120:
+                    reasons.append("Clock monitoring missing over 120 seconds")
+            integrity["affected_setups"] = affected_setups(report, integrity["spot_gaps"])
+            reasons.extend(integrity["first_faults"])
             eligible = not reasons
             body = {
                 "day": day,
@@ -562,6 +654,7 @@ def archive(db, now, data, issues, cap, evidence=None):
                 "checks": checks,
                 "eligible": eligible,
                 "validation_reasons": reasons,
+                "integrity": integrity,
                 "diagnostics": evidence or {},
             }
             db.execute(
@@ -582,7 +675,8 @@ def archive(db, now, data, issues, cap, evidence=None):
     dates = []
     for d, body in db.execute("SELECT day,body FROM reports ORDER BY day"):
         r = json.loads(body)
-        dates.append({"day": d, "eligible": r["eligible"]})
+        dates.append({"day": d, "eligible": r["eligible"],
+                      "reasons": r.get("validation_reasons", [])})
         if r["eligible"]:
             records.append(
                 {"day": d, **{k: v["metrics"]["net"] for k, v in r["books"].items()}}

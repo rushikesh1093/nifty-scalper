@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import date, datetime
-from typing import TYPE_CHECKING, Callable, Iterator, Optional
+from typing import TYPE_CHECKING, Awaitable, Callable, Iterator, Optional
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncSession
@@ -65,6 +65,9 @@ class RuntimeContext:
     control: "RunControlPort"                 # kill switch, study_phase, square_off_time
     is_replay: bool
     evidence_since: Optional[dict[str, date]] = None
+    # Paper workers bind a current health source. Offline simulations never
+    # query the host feed or inherit its current health.
+    entry_health: Optional[Callable[[], Awaitable[Optional[str]]]] = None
 
 
 _ctx: ContextVar[Optional[RuntimeContext]] = ContextVar("runtime_context")
