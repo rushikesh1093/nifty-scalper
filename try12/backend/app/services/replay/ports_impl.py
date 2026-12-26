@@ -25,6 +25,7 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Any, Optional
 
 from app.services.trading.regime_config import RegimeConfig
+from app.services.market_data.admission import rejection
 
 IST = timezone(timedelta(hours=5, minutes=30))
 CANDLE = timedelta(minutes=1)
@@ -196,10 +197,25 @@ class ReplayMarketData:
         self.vix: Optional[float] = None
         self.overrides: dict[str, dict] = {}          # synthesised path-2 ticks, one step only
 
+    def _accepted(self, rows):
+        # Input is writer order. Sorting by wall time before this check
+        # would resurrect packets rejected during a backwards clock step.
+        previous, exchange = None, 0
+        for row in rows:
+            receipt = utc(row["timestamp"])
+            stamp = row.get("exchange_ts")
+            reason = rejection(receipt, stamp, row.get("ltp"), previous, exchange)
+            if reason:
+                self.rejected[reason] = self.rejected.get(reason, 0) + 1
+                continue
+            previous, exchange = receipt, stamp or exchange
+            yield receipt, row
+
     def load_day(self, day_data) -> None:
+        self.rejected = {}
         self.candles = {tok: series((utc(c["timestamp"]) + CANDLE, c) for c in rows)
                         for tok, rows in day_data.candles.items()}
-        self.ticks = {tok: series((utc(t["timestamp"]), t) for t in rows)
+        self.ticks = {tok: series(self._accepted(rows))
                       for tok, rows in day_data.ticks.items()}
         self.snaps = {tok: series((utc(s["snapshot_time"]), s) for s in rows)
                       for tok, rows in day_data.snapshots.items()}
@@ -230,6 +246,8 @@ class ReplayMarketData:
             "open": t.get("open"), "high": t.get("high"), "low": t.get("low"),
             "close": t.get("close"), "volume": t.get("volume"), "oi": t.get("oi"),
             "best_bid": t.get("best_bid"), "best_ask": t.get("best_ask"),
+            "exchange_ts": t.get("exchange_ts"), "best_bid_qty": t.get("best_bid_qty"),
+            "best_ask_qty": t.get("best_ask_qty"),
             "ts": utc(ts).isoformat(),
         }
 

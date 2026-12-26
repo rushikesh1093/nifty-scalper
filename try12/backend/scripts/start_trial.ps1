@@ -7,7 +7,7 @@ function Test-ForwardWorker {
         return [bool]$status.state
     } catch { return $false }
 }
-if (Test-ForwardWorker) { Write-Host "Comparison already running at $url"; return }
+if (Test-ForwardWorker) { Write-Host "TradeMatrix Comparison already running at $url"; return }
 $logs = Join-Path $backend "logs"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -17,7 +17,7 @@ $worker = Start-Process -FilePath python -ArgumentList @("-X","utf8","-u","-m","
     -RedirectStandardOutput (Join-Path $logs "trial-$stamp.out.log") -RedirectStandardError $errLog
 for ($attempt = 0; $attempt -lt 30; $attempt++) {
     if ($worker.HasExited) { throw "Trial exited. Check $errLog" }
-    if (Test-ForwardWorker) { Write-Host "Comparison running at $url"; return }
+    if (Test-ForwardWorker) { Write-Host "TradeMatrix Comparison running at $url"; return }
     Start-Sleep -Seconds 1
 }
 throw "Trial startup timed out. Check $errLog"

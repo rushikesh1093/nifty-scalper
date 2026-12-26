@@ -275,6 +275,9 @@ class LiveInstruments:
         from app.runtime.context import trading_day
 
         as_of = trading_day()
+        for old in list(self._cache):
+            if old[1] != as_of:
+                self._cache.pop(old, None)
         key = (underlying.upper(), as_of)
         hit = self._cache.get(key)
         if hit is not None:
@@ -352,6 +355,7 @@ def live_context(row, session_factory: Callable) -> RuntimeContext:
     from app.services.cache.redis_client import redis_cache
 
     from app.services.metrics.strategy_evidence import paper_rule_since
+    from app.services.market_data.entry_health import primary_entry_block
     params = DbTradingParams(session_factory, initial_row=row)
     return RuntimeContext(
         run_id=LIVE_RUN_ID,
@@ -364,6 +368,7 @@ def live_context(row, session_factory: Callable) -> RuntimeContext:
         user_flags=DbUserFlags(session_factory, initial_row=row,
                                ttl_s=params.current().params_cache_ttl_s),
         evidence_since=paper_rule_since(params.current()),
+        entry_health=primary_entry_block,
         instruments=LiveInstruments(),
         control=DbRunControl(session_factory),
         is_replay=False,

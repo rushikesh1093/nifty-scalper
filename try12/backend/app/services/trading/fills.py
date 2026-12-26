@@ -50,7 +50,18 @@ def tick_age_seconds(tick: Optional[dict], now: datetime) -> Optional[float]:
         return None
     if t.tzinfo is None:
         t = t.replace(tzinfo=timezone.utc)
-    return max(0.0, (now - t).total_seconds())
+    age = (now - t).total_seconds()
+    if age < 0:
+        return None
+    if tick.get("exchange_ts"):
+        try:
+            exchange = float(tick["exchange_ts"]) / 1000
+        except (ValueError, TypeError, OverflowError):
+            return None
+        if not math.isfinite(exchange) or not 0 < exchange <= now.timestamp():
+            return None
+        age = max(age, now.timestamp() - exchange)
+    return age
 
 
 def rr_ok(sl_pct: float, target_pct: float, min_rr: float) -> tuple[bool, Optional[float]]:
@@ -70,6 +81,17 @@ def ceil_tick(x: float) -> float:
     return round(math.ceil(round(x / TICK, 6)) * TICK, 2)
 
 
+def quote_record(tick, age, qty, side):
+    """Evidence only. Never suppress a protective exit for unknown depth."""
+    tick = tick or {}
+    depth = tick.get(f"best_{side}_qty")
+    return {**{key: tick.get(key) for key in (
+                "ts", "exchange_ts", "ltp", "best_bid", "best_ask",
+                "best_bid_qty", "best_ask_qty")},
+            "age_s": age, "quantity": qty,
+            "depth": "unknown" if not depth else "thin" if depth < qty else "covered"}
+
+
 def quote_valid(bid, ask, age_s: Optional[float], params) -> bool:
     """Fresh (age <= stale_tick_seconds), uncrossed (ask >= bid, both > 0) and
     no wider than quote_max_spread_pct of mid."""
@@ -80,7 +102,7 @@ def quote_valid(bid, ask, age_s: Optional[float], params) -> bool:
         return False
     if bid <= 0 or ask <= 0 or ask < bid:
         return False
-    if age_s is None or age_s > params.stale_tick_seconds:
+    if age_s is None or not math.isfinite(age_s) or not 0 <= age_s <= params.stale_tick_seconds:
         return False
     mid = (bid + ask) / 2
     return (ask - bid) / mid * 100 <= params.quote_max_spread_pct + 1e-9
@@ -90,7 +112,34 @@ def entry_fill(ltp: float, bid, ask, age_s: Optional[float], params) -> tuple[fl
     """(price, entry_fill_source)."""
     if quote_valid(bid, ask, age_s, params):
         return ceil_tick(float(ask) * (1 + params.quote_slippage_pct / 100)), "ASK"
-    return round(ltp * (1 + (params.slippage_pct or 0) / 100), 2), "LTP_FALLBACK"
+    price = ltp * (1 + (params.slippage_pct or 0) / 100)
+    return (ceil_tick(price) if params.forward_trio else round(price, 2)), "LTP_FALLBACK"
+
+
+def unchanged_entry_quote(original, final, age, expected_price, qty, params):
+    """Reject stale, regressing or repriced quotes before committing an entry."""
+    if not original or not final or qty <= 0:
+        return False
+    try:
+        bid, ask, ltp = (float(final[k]) for k in ("best_bid", "best_ask", "ltp"))
+        if not all(math.isfinite(v) and v > 0 for v in (bid, ask, ltp)):
+            return False
+        if final.get("token") and original.get("token") and final["token"] != original["token"]:
+            return False
+        if not quote_valid(bid, ask, age, params) or ask != float(original["best_ask"]):
+            return False
+        if (ask - bid) * 200 / (ask + bid) > params.max_spread_pct:
+            return False
+        def received(t):
+            dt = datetime.fromisoformat(t["ts"])
+            return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        if received(final) < received(original):
+            return False
+        if float(final.get("exchange_ts") or 0) < float(original.get("exchange_ts") or 0):
+            return False
+        return entry_fill(ltp, bid, ask, age, params) == (expected_price, "ASK")
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return False
 
 
 def exit_fill(trigger_price: float, ltp: Optional[float], bid, ask, age_s: Optional[float],
@@ -118,6 +167,10 @@ def exit_fill(trigger_price: float, ltp: Optional[float], bid, ask, age_s: Optio
 
     if reason.startswith("SL") and ltp is not None and float(ltp) < price:
         price, source = round(float(ltp), 2), "LTP_GAP"
+    if params.forward_trio:
+        if reason.startswith("SL") and price > trigger_price:
+            price, source = trigger_price, "STOP_CAP"
+        price = floor_tick(price)
     return price, source
 
 
@@ -202,6 +255,21 @@ def statutory_charges(buy_value: float, sell_value: float, brokerage_amount: flo
 def net_pnl(gross: float, brokerage_amount: float, charges: float) -> float:
     """The identity every position and summary satisfies: gross − brokerage − charges."""
     return round(gross - brokerage_amount - charges, 2)
+
+
+def liquidation_totals(pos, price: float, p) -> tuple[float, float, float, float]:
+    """Whole-position totals at an executable exit, including any banked partial."""
+    qty = pos.quantity
+    lots = qty // pos.lot_size if pos.lot_size else pos.lots
+    closing = brokerage(max(lots or 0, 1), p)
+    paid = round((pos.brokerage or 0.0) + closing, 2)
+    # Entry brokerage is already in paid. Include its GST basis exactly once,
+    # even when a flat-fee entry was subsequently split across two closes.
+    entry_fee = 0 if pos.partial_closed and p.brokerage_flat_per_order else closing
+    charges = statutory_charges(pos.actual_entry * qty, price * qty, entry_fee + closing, p)
+    taxes = round((pos.statutory_charges or 0.0) + charges, 2)
+    gross = round((pos.gross_pnl or 0.0) + round((price - pos.actual_entry) * qty, 2), 2)
+    return gross, paid, taxes, net_pnl(gross, paid, taxes)
 
 
 def expected_round_trip_cost(entry_price: float, quantity: int, lots: int, params) -> float:

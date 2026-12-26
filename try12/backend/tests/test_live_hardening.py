@@ -289,6 +289,10 @@ def test_watchlist_uses_closed_spot_history_when_quotes_fail(monkeypatch):
     monkeypatch.setattr(mm.angel_client, "get_ltp", AsyncMock(side_effect=TimeoutError))
     candles = [{"timestamp": "2026-10-23 15:29:00", "close": 25400},
                {"timestamp": "2026-10-24 11:00:00", "close": 26000}]
+    for candle in candles:
+        px = candle["close"]
+        candle.update(open=px, low=px, high=px)
+    candles.append(dict(candles[0], timestamp="2026-10-23 15:29:00", high=1))
     monkeypatch.setattr(mm.redis_cache, "get_candles", AsyncMock(return_value=candles))
     assert run(mm.MarketManager()._get_spot_ltp("NIFTY")) == 25400
 
@@ -356,19 +360,27 @@ def _client_with(monkeypatch, responses):
 
     async def _sleep(s):
         sleeps.append(s)
+    monkeypatch.setattr(ac, "history_budget", ac.HistoryBudget(clock=lambda: sum(sleeps), store=None))
     monkeypatch.setattr(ac.AngelClient, "_client", _http)
     monkeypatch.setattr(ac.AngelClient, "ensure_logged_in", _ok)
     monkeypatch.setattr(ac.asyncio, "sleep", _sleep)
     return ac, calls, sleeps
 
 
-def test_historical_rate_limit_is_retried_with_backoff(monkeypatch):
+def test_historical_rate_limit_defers_next_pass_with_shared_backoff(monkeypatch):
     limited = "Access denied because of exceeding access rate"
     ac, calls, sleeps = _client_with(monkeypatch, [
         _Resp(403, limited), _Resp(403, limited), _Resp(200, data=[["t", 1, 2, 0.5, 1.5, 0]])])
-    rows = run(ac.AngelClient().get_candle_data("NSE", "99926000", "ONE_MINUTE", "a", "b"))
+    def fetch():
+        return run(ac.AngelClient().get_candle_data("NSE", "99926000", "ONE_MINUTE", "a", "b"))
+    for delay in (65, 125):
+        with pytest.raises(ac.HistoryDeferred):
+            fetch()
+        assert ac.history_budget.status()["cooldown_s"] == delay
+        sleeps.append(delay)
+    rows = fetch()
     assert rows == [["t", 1, 2, 0.5, 1.5, 0]] and len(calls) == 3
-    assert [s for s in sleeps if s >= 1] == [1.5, 3.0]               # backoff, not a hammer
+    assert sleeps == [65, 125]
 
 
 def test_other_403s_are_not_retried(monkeypatch):
@@ -422,6 +434,8 @@ def test_rest_futures_volume_is_scaled_to_feed_units_and_the_open_minute_dropped
             {"timestamp": (now - timedelta(minutes=1)).astimezone(ist).isoformat(), "volume": 150},
             {"timestamp": now.astimezone(ist).isoformat(), "volume": 20}]          # still forming
     rows.append({"timestamp": now.replace(hour=9, minute=14), "volume": 50})
+    for row in rows:
+        row.update(open=1, high=2, low=1, close=2)
     m = mm.MarketManager()
 
     async def _lot(token):

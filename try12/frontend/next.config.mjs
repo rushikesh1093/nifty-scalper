@@ -2,6 +2,20 @@
 const nextConfig = {
   reactStrictMode: true,
   devIndicators: false,
+  experimental: { proxyTimeout: 1810000 },
+  async rewrites() {
+    const api = process.env.BACKEND_INTERNAL_URL ?? "http://127.0.0.1:8000/api/v1";
+    const root = api.replace(/\/api\/v1\/?$/, "");
+    return [
+      { source: "/health", destination: root + "/health" },
+      { source: "/api/v1/:path*", destination: api + "/:path*" },
+      { source: "/desk/lab/runs", destination: "http://127.0.0.1:8021/runs" },
+      { source: "/desk/lab/runs/:id", destination: "http://127.0.0.1:8021/runs/:id" },
+      ...Object.entries({ monitor: 8020, intelligence: 8023, shadow: 8022, trial: 8018 }).map(([name,port]) => ({
+        source: "/desk/" + name + "/:path*", destination: "http://127.0.0.1:" + port + "/:path*",
+      })),
+    ];
+  },
 
   // The app uses no next/image. Unoptimized images skip the Image Optimization
   // API, the subject of several unpatched Next 14 advisories (docs/FRONTEND_AUDIT.md).

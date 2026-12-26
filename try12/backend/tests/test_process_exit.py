@@ -31,7 +31,7 @@ def _run(tmp_path, scenario):
 @pytest.mark.parametrize("scenario, key", [
     ("live_mode", "mode"),
     ("live_confirmed", "live_mode_confirmed"),
-    ("bad_params", "max_lots_per_trade"),
+    ("bad_params", "trade_amount"),
 ])
 def test_a_failed_startup_check_exits_the_process_non_zero(tmp_path, scenario, key):
     code, out = _run(tmp_path, scenario)
@@ -42,8 +42,9 @@ def test_a_failed_startup_check_exits_the_process_non_zero(tmp_path, scenario, k
     assert "Uvicorn running on" not in out
 
 
-def test_a_valid_row_starts_and_exits_zero(tmp_path):
-    code, out = _run(tmp_path, "ok")
+@pytest.mark.parametrize("scenario", ["ok", "one_lot"])
+def test_a_valid_row_starts_and_exits_zero(tmp_path, scenario):
+    code, out = _run(tmp_path, scenario)
     assert code == 0, out
     assert "Application startup complete" in out
     assert "Startup assertions failed" not in out

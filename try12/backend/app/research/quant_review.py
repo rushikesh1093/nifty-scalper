@@ -52,9 +52,10 @@ def inputs(events):
             }
         )
     quotes = defaultdict(dict)
+    from app.research.quality import reason
     for ts, token, expiry, strike, kind, ltp, bid, ask, oi, volume in snapshots:
         minute = ts.astimezone(data.IST).isoformat()[:16]
-        if minute[:10] in dates:
+        if minute[:10] in dates and not reason(minute, str(expiry), ltp, bid, ask):
             quotes[minute][str(token)] = (
                 str(expiry),
                 strike,
@@ -71,6 +72,8 @@ def inputs(events):
             for minute, token, *fields in db.execute("""
                 SELECT minute,token,expiry,strike,opt,ltp,bid,ask,oi,volume_cum
                 FROM opt_min WHERE underlying='NIFTY'"""):
+                if reason(minute, fields[0], *fields[3:6]):
+                    continue
                 if minute[:10] in dates:
                     quotes[minute][str(token)] = (*fields, 2)
     for e in events:

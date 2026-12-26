@@ -95,7 +95,9 @@ def test_check_position_uses_configured_square_off(sqlite_db, fake_redis, monkey
     fake_redis.put_tick("OPT1", 101.0)
     closed = []
 
-    async def _spy(pos_id, price, reason):
+    async def _spy(pos_id, price, reason, *, snapshot=None):
+        if reason in ("SL_STALE", "EOD"):
+            assert snapshot["token"] == "OPT1"
         closed.append((pos_id, price, reason))
 
     monkeypatch.setattr(paper_engine, "_close_position", _spy)

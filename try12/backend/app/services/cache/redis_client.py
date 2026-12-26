@@ -79,6 +79,24 @@ class RedisCache:
 
     # ── Full tick ─────────────────────────────────────────────────────────────
 
+    async def publish_batch(self, ticks):
+        """Keep both snapshot keys and the corresponding broadcast in receive order."""
+        async with self._r().pipeline(transaction=True) as pipe:
+            for tick in ticks:
+                token = tick["token"]
+                payload = json.dumps(tick, allow_nan=False)
+                pipe.setex(f"ltp:{token}", TTL_TICK, str(tick["ltp"]))
+                pipe.setex(f"tick:{token}", TTL_TICK, payload)
+                pipe.publish(f"feed:{token}", payload)
+            await pipe.execute()
+
+    async def set_snapshot(self, token: str, tick: dict):
+        """Publish compatibility LTP and full quote in one Redis transaction."""
+        async with self._r().pipeline(transaction=True) as pipe:
+            pipe.setex(f"ltp:{token}", TTL_TICK, str(tick["ltp"]))
+            pipe.setex(f"tick:{token}", TTL_TICK, json.dumps(tick, allow_nan=False))
+            await pipe.execute()
+
     async def set_tick(self, token: str, tick_data: dict):
         await self._r().setex(f"tick:{token}", TTL_TICK, json.dumps(tick_data))
 
@@ -124,7 +142,10 @@ class RedisCache:
         await pipe.execute()
 
     async def merge_option_history(self, token: str, history: list[dict]):
-        """Optimistic Redis transaction for option charts only. Keep concurrent live bars."""
+        await self.merge_history(token, history)
+
+    async def merge_history(self, token: str, history: list[dict]):
+        """Optimistic merge. Keep concurrent live bars."""
         from redis.exceptions import WatchError
         from app.services.market_data.levels import merge_dedup_by_timestamp
         key = f"ohlc:{token}:ONE_MINUTE"
@@ -135,7 +156,7 @@ class RedisCache:
                     current = [json.loads(row) for row in await pipe.lrange(key, -500, -1)]
                     merged = merge_dedup_by_timestamp(history, current)[-500:]
                     if not merged:
-                        raise ValueError("No timestamped option candles")
+                        raise ValueError("No timestamped candles")
                     pipe.multi()
                     pipe.delete(key)
                     pipe.rpush(key, *(json.dumps(row) for row in merged))

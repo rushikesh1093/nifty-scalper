@@ -16,6 +16,7 @@ from app.services.replay.ports_impl import ReplayClock
 from app.services.trading import exit_plan as xp, fills, risk_gate
 from app.services.trading.option_selector import choose_expiry, score_candidate, _candidate_sort_key
 from app.services.trading.regime_v2 import classify_v2
+from app.services.trading.trial_retry import retry_eligible
 from app.services.trading.strategy_runner import VIX_MIN, VIX_MAX, ATR_MIN_NIFTY
 from app.strategies import strategies
 from app.strategies.base import Direction
@@ -72,14 +73,15 @@ def walk(e, session, history, c, stop, iv, width, p):
     for j in range(e["idx"], len(candles)):
         bar = candles[j]
         at = bar["timestamp"]
+        hold = (at - candles[e["idx"]]["timestamp"]).total_seconds() / 60
         for step, px in enumerate(sim._path(bar,plan.side)):
-            action = xp.tick_action(plan,px,None,at.time())
+            action = xp.tick_action(plan,px,hold,at.time())
             if at.time() >= sim.SQUARE_OFF:
-                action = "EOD"
+                action = "EOD_DELAYED" if at.time() > sim.SQUARE_OFF else "EOD"
             elif action and step:
                 px = plan.spot_stop if action == xp.SPOT_SL else plan.spot_target
             mid,bid,ask = quote(px,c.strike,at,c.expiry,plan.sign>0,iv,width)
-            if mid <= stop and action != "EOD":
+            if mid <= stop and action not in ("EOD", "EOD_DELAYED"):
                 action = "SL"
                 if step:  # Intraminute crossing, distinct from a gap through the stop.
                     bid,ask = _tick(stop-max(.05,stop*width)), _tick(stop+max(.05,stop*width))
@@ -106,8 +108,39 @@ def walk(e, session, history, c, stop, iv, width, p):
     raise RuntimeError("missing exit")
 
 
+def _ranked_contracts(choices, result, sizing_fallback, args):
+    # The caller stops on the first valid fill. Never widen on quote or daily gates.
+    yield from choices
+    if sizing_fallback and result["result"] in ("SIZED_TO_ZERO", "STRATEGY_RISK_LIMIT"):
+        alternatives = sizing_fallback(*args)
+        if alternatives:
+            result["fallback_reason"] = result["result"]
+            yield from alternatives
+
+
+def eligible_retry(event, original):
+    if not original or (original["at"], original["strategy"]) != (event["at"], event["name"]):
+        return False
+    # Archived classify_v2 emits UNKNOWN whenever data_ok is false.
+    return retry_eligible(
+        underlying=event.get("underlying", "NIFTY"), strategy=event["name"],
+        original_stop=original.get("original_stop"), stage=original.get("stage"),
+        code=original.get("code"), clamp=original.get("binding_clamp"),
+        data_ok=event.get("data_ok", event.get("vol") != "UNKNOWN"), vol=event.get("vol"),
+    )
+
+
+def exit_evidence(end, reason):
+    """Keep the actual observation time even when no cutoff quote existed."""
+    cutoff = datetime.combine(end.date(), sim.SQUARE_OFF, end.tzinfo)
+    late = end > cutoff
+    return dict(square_off_due=sim.SQUARE_OFF.strftime("%H:%M"),
+                exit_delay_seconds=max(0, int((end - cutoff).total_seconds())),
+                exit_timing="DELAYED" if late else "MISSING" if reason == "DATA_END" else "ON_TIME")
+
+
 def run(events, sessions, capital, scenario, scale, width, *, diagnostic=False,
-        risk_kelly=False):
+        risk_kelly=False, sizing_fallback=None):
     """Diagnostic books isolate entry/exit quality with fixed sizing and no evidence lock."""
     p = budget_params(capital)
     clock = ReplayClock(datetime.fromisoformat(events[0]["at"]))
@@ -129,7 +162,15 @@ def run(events, sessions, capital, scenario, scale, width, *, diagnostic=False,
                                if v['status']=='DISABLED_FOR_RESEARCH'}
                 changed = False
             result = dict(scenario=scenario,capital=capital,at=e["at"],strategy=name)
+            parent = decisions[-1] if decisions else None
             decisions.append(result)
+            if e.get("trial_retry"):
+                if not eligible_retry(e, parent):
+                    result["result"] = "RETRY_INELIGIBLE"
+                    continue
+                result["original_rejection"] = parent["result"]
+            else:
+                result["original_stop"] = e.get("sl_pct", .20)
             reason = e["skip"]
             if busy and at <= busy:
                 reason = "OPEN"
@@ -174,12 +215,17 @@ def run(events, sessions, capital, scenario, scale, width, *, diagnostic=False,
             signal = SimpleNamespace(exit_plan=e["plan"],sl_pct=e.get("sl_pct", .20),
                                      target_pct=e.get("target_pct", .40))
             result["result"]="NO_CONTRACT"
-            for c in choices:
+            for c in _ranked_contracts(choices, result, sizing_fallback,
+                                       (e, at, e["expiry"], iv, width, p, fraction, qty)):
                 gate = risk_gate.size_contract(signal,c,fraction=fraction,regime_multiplier=1,
                                                used=0,realised=daily)
+                result.update(stage=gate.stage.value, code=gate.code.value if gate.code else None,
+                              binding_clamp=(gate.context or {}).get("binding_clamp"))
                 if gate.allowed:
                     if gate.context["one_lot_risk_with_fees"] > e.get("risk_limit", capital):
-                        result["result"] = "STRATEGY_RISK_LIMIT"
+                        # The paper gate reports the Afternoon cap as a risk clamp.
+                        result.update(result="STRATEGY_RISK_LIMIT", stage="SIZING",
+                                      code="SIZED_TO_ZERO", binding_clamp="max_risk_per_trade")
                         continue
                     if risk_budget is not None and gate.context["one_lot_risk_with_fees"] > risk_budget:
                         result["result"] = "KELLY_RISK"
@@ -216,6 +262,7 @@ def run(events, sessions, capital, scenario, scale, width, *, diagnostic=False,
                          spot=e["plan"]["spot_entry"],spot_stop=e["plan"]["spot_stop"],
                          spot_target=e["plan"]["spot_target"],rule=e.get("rule","current"))
             assert trade["planned"] <= .02*capital and entry*qty<=.4*capital
+            trade.update(exit_evidence(end, why))
             ledger.append(trade)
             book[name].append(trade["r_net"])
             changed = True

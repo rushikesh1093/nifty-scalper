@@ -80,9 +80,10 @@ def collect():
     with sqlite3.connect((ROOT/"nifty_history.db").as_uri()+"?mode=ro", uri=True) as db:
         vix.update({ts[:16]: px for ts, px in db.execute("SELECT ts,close FROM candles WHERE token='99926017'")})
     chains = defaultdict(dict)
+    from app.research.quality import reason
     for ts, token, exp, strike, kind, ltp, bid, ask, oi, volume in snapshots:
         key = ts.astimezone(data.IST).strftime("%Y-%m-%dT%H:%M")
-        if key in wanted:
+        if key in wanted and not reason(key, str(exp), ltp, bid, ask):
             chains[key][str(token)] = [str(exp), strike, kind, ltp, bid, ask, oi, volume,
                                        round(62-ts.second-ts.microsecond/1e6, 2)]
     for path in (ROOT/"options_archive.db", Path("backups/options_archive.db")):
@@ -90,6 +91,8 @@ def collect():
             for minute, token, *fields in db.execute("""
                     SELECT minute,token,expiry,strike,opt,ltp,bid,ask,oi,volume_cum
                     FROM opt_min WHERE underlying='NIFTY'"""):
+                if reason(minute, fields[0], *fields[3:6]):
+                    continue
                 if minute in wanted:
                     chains[minute][str(token)] = fields + [2]
     windows = []

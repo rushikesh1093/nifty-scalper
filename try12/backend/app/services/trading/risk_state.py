@@ -11,6 +11,7 @@ replay runs the identical code under its own run id and clock.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from typing import Optional
@@ -108,33 +109,28 @@ async def _last_known_price(pos_id: int) -> Optional[float]:
 
 
 async def _mark(pos) -> tuple[float, bool, Optional[str], Optional[float]]:
-    """(mark price, degraded, mark_source, tick age). Fresh valid quote → bid,
-    fresh LTP → ltp; stale or missing → last known; none → entry (zero
-    unrealised, still flagged degraded)."""
+    """Value a fresh snapshot at its modeled exit. Flag LTP-only, last-known
+    and entry-price estimates as degraded, and include both legs' costs."""
     p = params()
     tick, ltp = None, None
     try:
         tick = await market().get_tick(pos.token)
-        ltp = await market().get_ltp(pos.token)
+        ltp = float((tick or {}).get("ltp") or 0)
     except Exception as exc:
         logger.debug("MTM price read failed for pos %s: %s", pos.id, exc)
     age = fills.tick_age_seconds(tick, now_utc()) if tick else None
-    fresh = ltp is not None and ltp > 0 and age is not None and age <= p.stale_tick_seconds
+    fresh = ltp is not None and math.isfinite(ltp) and ltp > 0 and age is not None and age <= p.stale_tick_seconds
     if fresh:
         bid, ask = (tick or {}).get("best_bid"), (tick or {}).get("best_ask")
         if fills.quote_valid(bid, ask, age, p):
-            return float(bid), False, "BID", age
-        return float(ltp), False, "LTP", age
+            price, _ = fills.exit_fill(ltp, ltp, bid, ask, age, "MTM", p)
+            return price, False, "BID", age
+        price, _ = fills.exit_fill(ltp, ltp, bid, ask, age, "MTM", p)
+        return price, True, "LTP", age
     known = await _last_known_price(pos.id)
     if known is not None:
         return known, True, "LAST_KNOWN", age
     return float(pos.actual_entry or pos.entry_price or 0.0), True, "ENTRY", age
-
-
-def _exit_charges(mark: float, quantity: int, lots: int) -> float:
-    p = params()
-    brok = fills.brokerage(lots, p)
-    return brok + fills.statutory_charges(0.0, mark * quantity, brok, p)
 
 
 async def realised_today(db, run_id: str, day: date) -> float:
@@ -197,12 +193,7 @@ async def daily_loss_figure(db) -> DailyLoss:
     degradations = []
     for pos in open_rows:
         mark, is_degraded, source, age = await _mark(pos)
-        entry = float(pos.actual_entry or 0.0)
-        qty = int(pos.quantity or 0)
-        gross = (mark - entry) * qty
-        unrealised += gross - _exit_charges(mark, qty, int(pos.lots or 0))
-        if pos.partial_closed:                    # banked, but the position has not closed
-            unrealised += float(pos.partial_pnl or 0.0)
+        unrealised += fills.liquidation_totals(pos, mark, params())[-1]
         if is_degraded:
             degraded.append(pos.id)
             degradations.append((pos, source, age))

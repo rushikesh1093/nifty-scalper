@@ -41,6 +41,7 @@ from app.db.models.market_study import MarketDailySnapshot
 from app.db.models.option_chain import OptionChainSnapshot
 from app.db.models.regime import RegimeStateModel
 from app.db.models.tick import Tick
+from app.services.market_data.candle_quality import MinuteScan
 from app.services.replay.data_loader import (
     SPOT_TOKENS, replay_instruments, spot_candles, vix_for,
 )
@@ -82,10 +83,13 @@ class DayCoverage:
     status: str = SKIPPED
     cause: Optional[str] = None
     spot_candles: int = 0
+    spot_minutes_unverified: int = 0
+    spot_gaps: list = field(default_factory=list)
     prev_snapshot: Optional[str] = None
     option_tokens_with_ticks: int = 0
     option_tick_minutes: int = 0
     option_ticks: int = 0
+    rejected_option_ticks: int = 0
     unattributed_tokens: int = 0              # tick tokens with no instruments row (§26 item 4)
     universe_size: int = 0
     expiries: list = field(default_factory=list)   # [(iso, dte)] relative to this day
@@ -159,6 +163,27 @@ async def classify_day(db, underlying: str, day: date, params) -> DayCoverage:
     # facts first (all of them are reported, whichever criterion fails) ------
     candles = [c for c in await spot_candles(db, u, day) if _in_session(c["timestamp"])]
     cov.spot_candles = len(candles)
+    # No look-ahead into trading logic. Audit stored spot bars separately
+    # from the coverage criteria and never infer continuity from OHLC alone.
+    if candles:
+        scan = MinuteScan()
+        rows = await db.stream(select(Tick.timestamp, Tick.exchange_ts, Tick.ltp, Tick.volume)
+                               .where(Tick.token == SPOT_TOKENS[u], Tick.timestamp >= start,
+                                      Tick.timestamp < end).order_by(Tick.id)
+                               .execution_options(yield_per=4096))
+        try:
+            async for stamp, exchange, price, volume in rows:
+                scan.add(utc(stamp), exchange, price, volume)
+        finally:
+            await rows.close()
+        observed = scan.finish()
+        for bar in candles:
+            stamp = utc(bar["timestamp"])
+            quality = observed.get(stamp)
+            if quality is None:
+                cov.spot_minutes_unverified += 1
+            elif quality["incomplete"]:
+                cov.spot_gaps.append(dict(minute=stamp.astimezone(IST).isoformat(), **quality))
     from app.services.market_data.prev_session import prev_session_snapshot
     prev = getattr(await prev_session_snapshot(db, u, day), "date", None)
     cov.prev_snapshot = prev.isoformat() if prev else None
@@ -174,10 +199,21 @@ async def classify_day(db, underlying: str, day: date, params) -> DayCoverage:
     cov.unattributed_tokens = len(unattributed)
     option_tokens = {i.token for i in universe} | unattributed
     if option_tokens:
-        stamps = (await db.execute(select(Tick.token, Tick.timestamp).where(
+        from app.services.market_data.admission import rejection
+        stamps = (await db.execute(select(Tick.token, Tick.timestamp, Tick.exchange_ts, Tick.ltp).where(
             Tick.token.in_(sorted(option_tokens)), Tick.timestamp >= start,
-            Tick.timestamp < end))).all()
-        in_session = [(tok, ts) for tok, ts in stamps if _in_session(ts)]
+            Tick.timestamp < end).order_by(Tick.id)))
+        watermarks = {}
+        in_session = []
+        for tok, ts, exchange, price in stamps:
+            previous, last = watermarks.get(tok, (None, 0))
+            if rejection(utc(ts), exchange, price, previous, last):
+                if _in_session(ts):
+                    cov.rejected_option_ticks += 1
+                continue
+            watermarks[tok] = utc(ts), exchange or last
+            if _in_session(ts):
+                in_session.append((tok, ts))
         cov.option_ticks = len(in_session)
         cov.option_tokens_with_ticks = len({tok for tok, _ in in_session})
         cov.option_tick_minutes = len({utc(ts).replace(second=0, microsecond=0)

@@ -92,7 +92,7 @@ def test_unreadable_price_degrades_the_mark_instead_of_breaching(runtime_ctx, sq
                                                                 fake_redis):
     run(seed_config(sqlite_db))
     run(add_position(sqlite_db))
-    fake_redis.put_tick("OPT1", 90.0)
+    fake_redis.drop_price("OPT1")
     fake_redis.fail_ltp = True
     with using(with_cfg(runtime_ctx, max_daily_loss=500.0)):
         loss = _loss(sqlite_db)

@@ -167,6 +167,7 @@ async def paper_positions():
 
 
 def paper_audit():
+    from app.research.quality import reason
     rows = []
     for pid, name, symbol, start, end, buy, sell, qty, net in asyncio.run(
         paper_positions()
@@ -177,11 +178,12 @@ def paper_audit():
         marks = {}
         for path in ARCHIVES:
             with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as db:
-                for minute, bid in db.execute(
-                    "SELECT minute,bid FROM opt_min WHERE symbol=? AND minute>=? AND minute<? AND bid>0",
+                for minute, bid, expiry, ltp, ask in db.execute(
+                    "SELECT minute,bid,expiry,ltp,ask FROM opt_min WHERE symbol=? AND minute>=? AND minute<? AND bid>0",
                     (symbol, lo.isoformat()[:16], hi.isoformat()[:16]),
                 ):
-                    marks[minute] = float(bid)
+                    if not reason(minute, expiry, ltp, bid, ask):
+                        marks[minute] = float(bid)
         prices = [float(buy), float(sell), *marks.values()]
         rows.append(
             {

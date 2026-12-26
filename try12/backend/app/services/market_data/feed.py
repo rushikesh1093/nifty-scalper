@@ -51,6 +51,8 @@ import struct
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from app.services.market_data.feed_guard import FeedGuard
+from app.core.config import settings
 from typing import Any, Callable, Optional
 
 import websockets
@@ -61,7 +63,7 @@ try:  # websockets >= 10 exposes the connection state enum here (17.1 installed)
 except Exception:  # pragma: no cover — very old websockets
     _WsState = None
 
-from app.services.broker.angel_client import _session, angel_client
+from app.services.broker.angel_client import _session, angel_client, history_budget
 
 logger = logging.getLogger(__name__)
 
@@ -269,8 +271,12 @@ class MarketFeed:
 
     def __init__(self):
         self._ws:               Optional[Any] = None   # websockets ClientConnection
+        self._sent_nfo: set[str] = set()
         self._subscriptions:    dict[int, list[str]] = {}  # exchange_code → [token,...]
         self._mode:             int = 3   # SNAP_QUOTE by default
+        self.guard = FeedGuard()
+        self._connect_task = None
+        self._spots = {settings.NIFTY_TOKEN, settings.BANKNIFTY_TOKEN}
         self._async_handlers:   list[Callable] = []
         self._running:          bool = False
         self._reconnect_count:  int  = 0
@@ -282,13 +288,14 @@ class MarketFeed:
     # ── Public API ────────────────────────────────────────────────────────────
 
     def add_async_handler(self, handler: Callable):
-        self._async_handlers.append(handler)
+        if handler not in self._async_handlers:
+            self._async_handlers.append(handler)
 
     def subscribe(self, exchange: str, tokens: list[str]):
         code = EXCHANGE_STR_MAP.get(exchange.upper(), NSE_FO)
         if code not in self._subscriptions:
             self._subscriptions[code] = []
-        new = [t for t in tokens if t not in self._subscriptions[code]]
+        new = [t for t in dict.fromkeys(tokens) if t not in self._subscriptions[code]]
         self._subscriptions[code].extend(new)
         logger.info("Queued subscribe: %s (%d) → %d tokens", exchange, code, len(new))
 
@@ -300,8 +307,10 @@ class MarketFeed:
             ]
 
     async def start(self):
+        if self._connect_task and not self._connect_task.done():
+            return
         self._running = True
-        asyncio.create_task(self._connect_loop())
+        self._connect_task = asyncio.create_task(self._connect_loop())
 
     async def stop(self):
         self._running = False
@@ -309,11 +318,19 @@ class MarketFeed:
             self._hb_task.cancel()
         if self._ws:
             await self._ws.close()
+        if self._connect_task:
+            self._connect_task.cancel()
+            await asyncio.gather(self._connect_task, return_exceptions=True)
+            self._connect_task = None
         logger.info("MarketFeed stopped.")
 
     @property
     def is_connected(self) -> bool:
         return _ws_is_open(self._ws)
+
+    def sent_nfo(self):
+        """Sent on this socket. Only received quotes prove delivery."""
+        return sorted(self._sent_nfo) if self.is_connected else []
 
     @property
     def subscription_count(self) -> int:
@@ -350,7 +367,7 @@ class MarketFeed:
                 lasted = time.monotonic() - opened_at
                 if not self._running:            # stop() closed it: not a failure
                     break
-                if lasted >= STABLE_CONNECTION_S:
+                if self.guard.recycling or lasted >= STABLE_CONNECTION_S:
                     self._reconnect_count = 0
                     continue
                 self._reconnect_count += 1
@@ -403,27 +420,54 @@ class MarketFeed:
             ping_timeout=None,
             max_size=10 * 1024 * 1024,
             open_timeout=15,
+            close_timeout=1,
         ) as ws:
+            self.guard.connected()
             self._ws = ws
             logger.info("✅ WebSocket connected. Subscribing %d token groups...",
                         len(self._subscriptions))
-            if self._down_alerted:
-                from app.core.alerts import alert, INFO
-                alert("feed_up", "Market feed reconnected", level=INFO)
-                self._down_alerted = False
-
             self._hb_task = asyncio.create_task(self._heartbeat_loop())
-            await self._send_subscriptions()
-
+            watchdog = asyncio.create_task(self._watch_delivery(ws))
             try:
+                await self._send_subscriptions()
                 async for message in ws:
+                    if self.guard.recycling:
+                        break
                     await self._handle_message(message)
             except ConnectionClosed as exc:
                 logger.warning("WebSocket closed: code=%s reason=%s", exc.code, exc.reason)
             finally:
-                if self._hb_task:
-                    self._hb_task.cancel()
+                watchdog.cancel()
+                self._hb_task.cancel()
+                await asyncio.gather(watchdog, self._hb_task, return_exceptions=True)
                 self._ws = None
+                history_budget.paused = True
+
+    async def _watch_delivery(self, ws):
+        while self._running and self._ws is ws:
+            await asyncio.sleep(1)
+            if self._ws is not ws:
+                return
+            recycle = self.guard.should_recycle()
+            history_budget.paused = self.guard.stale or (
+                self.guard.started is not None and bool(self.guard.expected.keys() - self.guard.good.keys()))
+            if recycle:
+                from app.core.alerts import alert, WARNING
+                reason = self.guard.last_reason
+                logger.warning("Required feed stalled (%s). Reconnecting feed.", reason)
+                self._down_alerted = True
+                alert("feed_down", f"Market delivery stalled ({reason}), reconnecting",
+                      level=WARNING, throttle_s=120)
+                start = time.monotonic()
+                try:
+                    await asyncio.wait_for(ws.close(code=1012, reason="stalled index delivery"), 3)
+                except Exception as exc:
+                    logger.warning("Stalled WebSocket close failed (%s)", type(exc).__name__)
+                    if self._ws is ws and getattr(ws, "transport", None) is not None:
+                        ws.transport.abort()
+                finally:
+                    self.guard.last_close_s = round(time.monotonic() - start, 3)
+                return
 
     async def _heartbeat_loop(self):
         """
@@ -438,6 +482,7 @@ class MarketFeed:
             try:
                 if _ws_is_open(self._ws):
                     await self._ws.send("ping")
+                    self.guard.last_ping = time.monotonic()
             except asyncio.CancelledError:
                 raise
             except ConnectionClosed:
@@ -448,6 +493,8 @@ class MarketFeed:
     # ── Subscription ──────────────────────────────────────────────────────────
 
     async def _send_subscriptions(self):
+        self._sent_nfo.clear()
+        ws = self._ws
         if not self._subscriptions or not self._ws:
             return
 
@@ -470,7 +517,13 @@ class MarketFeed:
 
         chunk_size = 50
         for i in range(0, len(flat), chunk_size):
-            chunk = flat[i: i + chunk_size]
+            if self._ws is not ws:
+                return
+            # A watchlist update can remove tokens while an earlier batch awaits I/O.
+            chunk = [f for f in flat[i: i + chunk_size]
+                     if f["tokens"][0] in self._subscriptions.get(f["exchangeType"], ())]
+            if not chunk:
+                continue
             # Group by exchangeType again for the message
             grouped: dict[int, list[str]] = {}
             for f in chunk:
@@ -487,43 +540,49 @@ class MarketFeed:
                     ],
                 },
             }
-            await self._ws.send(json.dumps(msg))
+            await ws.send(json.dumps(msg))
+            if self._ws is not ws:
+                return
+            self._sent_nfo.update(grouped.get(NSE_FO, []))
             logger.debug("Subscribed chunk of %d tokens", len(chunk))
             await asyncio.sleep(0.05)
 
     async def send_subscribe(self, exchange: str, tokens: list[str]):
         self.subscribe(exchange, tokens)
-        if not _ws_is_open(self._ws):
-            return
-        code = EXCHANGE_STR_MAP.get(exchange.upper(), NSE_FO)
-        msg = {
-            "correlationID": f"sub{int(time.time())}",
-            "action": 1,
-            "params": {
-                "mode": self._mode,
-                "tokenList": [{"exchangeType": code, "tokens": tokens}],
-            },
-        }
-        await self._ws.send(json.dumps(msg))
+        await self._send_change(exchange, tokens, True)
 
     async def send_unsubscribe(self, exchange: str, tokens: list[str]):
         self.unsubscribe(exchange, tokens)
-        if not _ws_is_open(self._ws):
-            return
+        await self._send_change(exchange, tokens, False)
+
+    async def _send_change(self, exchange, tokens, adding):
+        ws = self._ws
         code = EXCHANGE_STR_MAP.get(exchange.upper(), NSE_FO)
-        msg = {
-            "correlationID": f"unsub{int(time.time())}",
-            "action": 0,
-            "params": {
-                "mode": self._mode,
-                "tokenList": [{"exchangeType": code, "tokens": tokens}],
-            },
-        }
-        await self._ws.send(json.dumps(msg))
+        tokens = list(dict.fromkeys(tokens))
+        for start in range(0, len(tokens), 50):
+            if start:
+                await asyncio.sleep(.05)
+            if self._ws is not ws or not _ws_is_open(ws):
+                return
+            desired = set(self._subscriptions.get(code, ()))
+            batch = [t for t in tokens[start:start+50] if (t in desired) == adding]
+            if not batch:
+                continue
+            msg = {"correlationID": f"{'sub' if adding else 'unsub'}{int(time.time())}",
+                   "action": int(adding),
+                   "params": {"mode": self._mode,
+                              "tokenList": [{"exchangeType": code, "tokens": batch}]}}
+            await ws.send(json.dumps(msg))
+            if self._ws is ws and code == NSE_FO:
+                if adding:
+                    self._sent_nfo.update(batch)
+                else:
+                    self._sent_nfo.difference_update(batch)
 
     # ── Message handling ──────────────────────────────────────────────────────
 
     async def _handle_message(self, message):
+        self.guard.frame(message)
         if message == "pong":
             return
 
@@ -531,6 +590,13 @@ class MarketFeed:
             tick = _parse_binary_tick(message)
             if tick is None:
                 return
+            if tick.token in self._spots or tick.token in self.guard.expected:
+                self.guard.observe(tick)
+                if (self._down_alerted and not self.guard.stale and self.guard.expected
+                        and self.guard.expected.keys() <= self.guard.good.keys()):
+                    from app.core.alerts import alert, INFO
+                    alert("feed_up", "Required market streams restored", level=INFO)
+                    self._down_alerted = False
             for handler in self._async_handlers:
                 try:
                     await handler(tick)

@@ -47,8 +47,42 @@ def test_a_full_day_is_tradeable_and_reports_its_facts(cov_db):
     assert d.spot_candles == 345 and d.option_tick_minutes == 345
     assert d.option_tokens_with_ticks == 34 and d.unattributed_tokens == 0
     assert d.snapshot_cadence_s == 300.0                      # observed, not assumed
+    assert d.spot_minutes_unverified == 345 and not d.spot_gaps
     assert d.chosen_expiry == "2026-09-03" and d.nearest_dte == 2
     assert d.ce_strikes >= 8 and d.pe_strikes >= 8 and d.vix_gate == "evaluated"
+
+
+def test_intraminute_evidence_is_independent_of_minute_presence(cov_db):
+    from datetime import datetime, timezone
+    from app.db.models.tick import Tick
+    Session, url = cov_db
+    fill_db(url, [DAY1], scripted_quote({}))
+    base = datetime(2026, 9, 1, 6, 50, tzinfo=timezone.utc)
+    seconds = [*range(0, 46, 5), 46.567427, 77.499599, *range(80, 120, 5)]
+    add_rows(Session, *(Tick(token=coverage.SPOT_TOKENS["NIFTY"], symbol="NIFTY", exchange="NSE",
+                             ltp=22600., timestamp=base + timedelta(seconds=s)) for s in seconds))
+    day = _classify(Session)
+    assert day.spot_candles == 345 and day.status == "TRADEABLE"
+    assert day.spot_minutes_unverified == 343
+    assert [g["minute"][11:16] for g in day.spot_gaps] == ["12:20", "12:21"]
+    assert all(g["max_gap_s"] == 30.932172 for g in day.spot_gaps)
+
+
+def test_future_exchange_rows_do_not_count_as_coverage(cov_db):
+    Session, url = cov_db
+    fill_db(url, [DAY1], scripted_quote({}))
+    _sql(url, "UPDATE ticks SET exchange_ts=4102444800000, best_bid_qty=65, best_ask_qty=130")
+    d = _classify(Session)
+    assert d.option_ticks == d.option_tick_minutes == d.option_tokens_with_ticks == 0
+    assert d.rejected_option_ticks > 0
+    from app.services.replay.data_loader import load_day
+    async def raw_rows():
+        async with Session() as db:
+            return await load_day(db, DAY1, ["NIFTY"])
+    raw = run(raw_rows())
+    sample = next(iter(raw.ticks.values()))[0]
+    assert sample["exchange_ts"] == 4102444800000
+    assert (sample["best_bid_qty"], sample["best_ask_qty"]) == (65, 130)
 
 
 def test_a_day_opening_outside_the_strike_grid_still_builds_and_is_tradeable(cov_db):

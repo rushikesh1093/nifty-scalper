@@ -1,0 +1,67 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>TradeMatrix | Momentum shadow | NIFTY</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%2352e3c4%22%2F%3E%3Cpath%20fill%3D%22%23081b2b%22%20d%3D%22M4%208h10v3.5h-3.3V24H7.3V11.5H4zM14%2024V8h3.2l4%206%203.8-6h3v16h-3.4V14l-3.5%205.2-3.7-5.2v10z%22%2F%3E%3C%2Fsvg%3E">
+<style>
+body{background:#10181f;color:#edf4f8;font:16px/1.55 system-ui;margin:6vh auto;padding:0 5%;max-width:990px}
+h1{letter-spacing:-1.5px;font-size:clamp(30px,5vw,48px);margin:8px 0}h2{font-size:19px;margin-top:32px}
+small,p,th{color:#afbfcc}strong,a{color:#73e4c6}section{background:#18252f;border:1px solid #2c404d;border-radius:14px;padding:16px;overflow:auto}
+table{width:100%;white-space:nowrap;border-collapse:collapse;text-align:right;font-variant-numeric:tabular-nums}
+td,th{padding:10px;border-bottom:1px solid #31434e}th{font-weight:500;font-size:14px}td:first-child,th:first-child{text-align:left}
+#stats{font-size:20px}#state{color:#ffd28a}footer{margin-top:32px}a{margin-right:20px}
+</style>
+<small><strong>TradeMatrix</strong> &nbsp; / &nbsp; NIFTY &nbsp; / &nbsp; PAPER ONLY &nbsp; / &nbsp; &#8377;80,000</small>
+<h1>Momentum shadow</h1>
+<strong id="state">Checking worker...</strong><p id="period"></p>
+<section><table><thead><tr><th>Account</th><th>Entries</th><th>Open</th><th>Gross</th><th>Brokerage</th><th>Taxes &amp; fees</th><th>Net</th><th>Max DD</th></tr></thead><tbody id="books"></tbody></table></section>
+<small>Both accounts measured since shadow launch. P&amp;L and drawdown use closed trades. Slippage is included in fills.</small>
+<h2>Afternoon Continuation · Shadow only</h2>
+<section><strong id="trail">Checking protection…</strong>
+<p>Only sizing retries qualify. At a gain of 2R the premium stop begins following the highest qualifying price by 1R. Advances require a fresh, valid quote and bid size covering the position. Risk (1R) is the entry fill minus the initial stop.</p></section>
+<h2>Regular Afternoon Continuation · Observation only</h2>
+<section><strong id="stallState">Waiting for comparison data</strong>
+<p>After +2R, watch for 15 minutes without a new closing high, an adverse five-minute NIFTY candle and a falling premium. The comparison uses a recorded bid and never changes a paper exit. Times in IST. Difference is experimental net minus actual net.</p>
+<table><thead><tr><th>Entry / option</th><th>State</th><th>Missing min</th><th>Signal</th><th>Experimental exit / net</th><th>Actual exit / net</th><th>Difference</th></tr></thead><tbody id="stallRows"></tbody></table></section>
+<h2>EMA RSI · 0.50 absolute delta comparison</h2>
+<section><strong id="emaCount"></strong>
+<p>Same expiry and side. Both asks are selection snapshots. Only the current strike goes through paper execution. The comparison has no independent sizing or fill.</p>
+<table><thead><tr><th>Entry (IST)</th><th>Expiry / side</th><th>Current strike / |Δ| / ask</th><th>Paper fill</th><th>Closest strike / |Δ| / ask</th><th>Result</th></tr></thead><tbody id="emaRows"></tbody></table></section>
+<h2>Momentum Burst fallback</h2>
+<section><strong id="stats"></strong><div id="skip"></div>
+<p>After normal selection and any eligible sizing retry fail the risk limit, check one strike in the money and two or three strikes out of the money. Keep the same expiry and risk limits.</p></section>
+<h2>Recent shadow trades</h2><section><table><thead><tr><th>Option</th><th>Strategy</th><th>Search</th><th>Entry</th><th>Exit</th><th>Net</th></tr></thead><tbody id="recent"></tbody></table><p id="empty"></p></section>
+<p>Entries require fresh bid and ask quotes. Exits show the paper engine's fill source, including simulated targets and emergency exits.</p>
+<footer><a href="http://127.0.0.1:8020/">Existing accounts</a><a href="/status">Status &amp; fee rates</a></footer>
+<script>
+const el=id=>document.getElementById(id),money=n=>n.toLocaleString('en-IN',{style:'currency',currency:'INR'});
+function row(id,items){const r=el(id).insertRow();for(const v of items)r.insertCell().textContent=v}
+const stamp=t=>new Date(t).toLocaleString('en-IN',{timeZone:'Asia/Kolkata'});
+async function refresh(){
+try{
+const d=await (await fetch('/status',{cache:'no-store',signal:AbortSignal.timeout(5000)})).json();
+el('state').textContent=d.state;
+if(!d.shadow||!(Date.now()-Date.parse(d.updated)<35000))throw Error();
+el('period').textContent='Since '+stamp(d.since)+' IST / Updated '+stamp(d.updated)+' IST';
+el('books').replaceChildren();el('recent').replaceChildren();
+for(const [label,b] of [['Shadow',d.shadow],['Original',d.current]])row('books',[label,b.entries,b.open,...[b.gross,b.brokerage,b.charges,b.net,b.drawdown].map(money)]);
+const m=d.momentum;
+const ema=m.ema_delta_comparison;
+el('emaRows').replaceChildren();
+el('emaCount').textContent=ema?ema.recorded+' recorded · '+ema.different+' different strikes · '+(ema.unavailable??'—')+' unavailable · '+(ema.unrecorded??'—')+' unrecorded (all NIFTY EMA positions, including older entries). Quotes only.':'Comparison unavailable';
+const quote=q=>q?[q.strike,q.delta==null?'—':Math.abs(q.delta).toFixed(4),money(q.ask)].join(' / '):'—';
+for(const r of ema?.recent||[])row('emaRows',[stamp(r.entry_time),r.expiry?r.expiry+' '+r.side:'—',quote(r.current),money(r.actual_fill),quote(r.alternative),r.state]);
+const obs=d.afternoon_comparison;
+el('stallRows').replaceChildren();
+el('stallState').textContent=obs?.error||(obs?.updated?'Last check '+stamp(obs.updated)+(obs.recent.length?'':' · No regular entries yet'):'Comparison unavailable');
+const exitText=x=>x?stamp(x.time)+' / '+(x.net==null?'—':money(x.net)):'—';
+for(const r of obs?.recent||[])row('stallRows',[stamp(r.entry_time)+' '+r.symbol,r.state,r.missing_minutes??'—',r.signal?stamp(r.signal.time):'—',exitText(r.experiment),exitText(r.actual),r.delta==null?'—':money(r.delta)]);
+const trail=m.afternoon_retry_trail;
+el('trail').textContent=trail?.policy==='PM_RETRY_2R'
+ ? (trail.open.map(p=>p.symbol+' · '+(p.armed?'Trailing':'Waiting for '+money(p.trigger))+' · Stop '+money(p.stop)).join(' / ')||'2R trail enabled · No open retry position')
+ : 'Protection status unavailable';
+el('stats').textContent=m.attempts+' attempts / '+m.entries+' entries / '+money(m.closed_net)+' closed net';
+el('skip').textContent=m.last_skip?'Last fallback rejection - '+m.last_skip:'';
+for(const t of m.recent)row('recent',[t.symbol,t.strategy,t.fallback?'Fallback':'Standard',t.entry,t.exit||'Open',t.net===null?'--':money(t.net)]);
+el('empty').textContent=m.recent.length?'':'No shadow trades yet.';
+}catch{el('trail').textContent='Protection status unavailable';el('state').textContent='No fresh status. Any displayed figures may be stale.'}}
+refresh();setInterval(refresh,10000);
+</script></html>

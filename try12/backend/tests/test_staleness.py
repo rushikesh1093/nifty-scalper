@@ -15,7 +15,9 @@ SQ = dtime(15, 15)
 def closes(monkeypatch):
     calls = []
 
-    async def _spy(pos_id, price, reason):
+    async def _spy(pos_id, price, reason, *, snapshot=None):
+        if reason in ("SL_STALE", "EOD"):
+            assert snapshot["token"] == "OPT1"
         calls.append((pos_id, price, reason))
 
     monkeypatch.setattr(paper_engine, "_close_position", _spy)

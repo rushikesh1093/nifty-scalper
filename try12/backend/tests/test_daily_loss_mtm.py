@@ -135,7 +135,10 @@ def test_stale_price_marks_at_the_last_known_price(day, sqlite_db, fake_redis):
     paper_engine._last_known[pid] = (95.0, day.clock.now_utc())
     loss = _figure(sqlite_db)
     assert loss.mtm_degraded and loss.degraded_positions == [pid]
-    assert -5 * 65 - 60 < loss.unrealised < -5 * 65      # marked at 95, not at the stale 50
+    from app.services.trading import fills
+    from app.runtime.context import params
+    assert loss.unrealised == round(-5 * 65 - 40 - fills.statutory_charges(
+        100 * 65, 95 * 65, 40, params()), 2)      # marked at 95, not at the stale 50
 
 
 def test_degraded_marks_write_one_row_per_position_per_day(day, sqlite_db, fake_redis):

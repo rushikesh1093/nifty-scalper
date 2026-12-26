@@ -267,7 +267,7 @@ def _on_page(canvas, doc):
     # Footer text
     canvas.setFont("Helvetica", 7)
     canvas.setFillColor(C_GRAY2)
-    canvas.drawString(MARGIN, 7 * mm, "Nifty Scalper — Automated Options Trading System")
+    canvas.drawString(MARGIN, 7 * mm, "TradeMatrix — Automated Options Trading System")
     canvas.drawRightString(PAGE_W - MARGIN, 7 * mm,
                            f"Page {doc.page}  |  Generated {datetime.now(IST).strftime('%d %b %Y %H:%M IST')}")
     canvas.restoreState()
@@ -290,8 +290,8 @@ def _build_pdf(
         leftMargin=MARGIN, rightMargin=MARGIN,
         topMargin=MARGIN + 4 * mm,
         bottomMargin=14 * mm,
-        title="Nifty Scalper — Trade Report",
-        author="Nifty Scalper",
+        title="TradeMatrix — Trade Report",
+        author="TradeMatrix",
     )
 
     s    = _styles()
@@ -308,7 +308,7 @@ def _build_pdf(
 
     # Two-column header: title left, metadata right
     header_data = [[
-        _p("Nifty Scalper", s["title"]),
+        _p("TradeMatrix", s["title"]),
         _p(f"<b>Period</b><br/>{period_str}<br/>"
            f"<b>Mode</b>  {mode_label}",
            ParagraphStyle("meta", fontSize=9, textColor=C_GRAY1,
@@ -682,7 +682,7 @@ async def download_trade_report(
         list(positions), list(daily_rows), cfg, d_from, d_to, mode_filter,
     )
 
-    filename = f"nifty_scalper_report_{d_from}_{d_to}.pdf"
+    filename = f"tradematrix_report_{d_from}_{d_to}.pdf"
     return StreamingResponse(
         io.BytesIO(pdf_bytes),
         media_type="application/pdf",

@@ -6,7 +6,7 @@ import redis.asyncio as aioredis
 
 
 async def check():
-    r = aioredis.from_url("redis://localhost:6379/0", encoding="utf-8", decode_responses=True)
+    r = aioredis.from_url("redis://127.0.0.1:6379/0", encoding="utf-8", decode_responses=True)
     await r.ping()
     print("Redis: connected")
 

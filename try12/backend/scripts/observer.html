@@ -2,7 +2,8 @@
 <html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Paper monitor · Nifty Scalper</title>
+<title>Paper monitor · TradeMatrix</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%2352e3c4%22%2F%3E%3Cpath%20fill%3D%22%23081b2b%22%20d%3D%22M4%208h10v3.5h-3.3V24H7.3V11.5H4zM14%2024V8h3.2l4%206%203.8-6h3v16h-3.4V14l-3.5%205.2-3.7-5.2v10z%22%2F%3E%3C%2Fsvg%3E">
 <style>
 :root{color-scheme:dark;--bg:#090e17;--panel:#101724;--line:#253247;--sub:#a7b6ce;--mint:#46dfba;--blue:#a9b4ff;--warn:#ffc77e}
 *{box-sizing:border-box}
@@ -53,11 +54,12 @@ pre{padding:12px 19px;overflow:auto;font-size:12px}
 .bar span{display:block;background:var(--mint);height:100%}
 @media(max-width:940px){.cards{grid-template-columns:repeat(2,minmax(0,1fr))}.two{grid-template-columns:1fr}nav{gap:16px}}
 @media(max-width:580px){nav{min-height:52px;font-size:13px}.brand{font-size:0;gap:0}nav b{font-size:10px}main{margin-top:20px}.cards{gap:9px}article{padding:13px}article strong{font-size:21px}article h3{font-size:13px}.tabs{gap:18px}.tools{gap:7px}th,td{padding:10px 12px}select,input{font-size:13px}section>header{padding:14px}details small{display:block;margin:4px 0}}
+.brand svg{background:none;padding:0;stroke:none;flex-shrink:0}
 </style>
 </head>
 <body>
 <nav aria-label="Trading workspace">
-<a class="brand" href="http://127.0.0.1:3000/" aria-label="Nifty Scalper"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 17l7-7 5 5 8-9m-7 0h7v7"/></svg>Nifty Scalper</a>
+<a class="brand" href="http://127.0.0.1:3000/" aria-label="TradeMatrix"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32"><rect width="32" height="32" rx="8" fill="#52e3c4"/><path fill="#081b2b" d="M4 8h10v3.5h-3.3V24H7.3V11.5H4zM14 24V8h3.2l4 6 3.8-6h3v16h-3.4V14l-3.5 5.2-3.7-5.2v10z"/></svg>TradeMatrix</a>
 <a href="http://127.0.0.1:3000/">Market</a><a href="http://127.0.0.1:3000/trading">Trading</a>
 <a href="http://127.0.0.1:8018/">Forward test</a><b>READ ONLY</b>
 </nav>
@@ -122,6 +124,11 @@ function overview(root){
  root.append(panel('Open risk','Initial premium risk excludes fees and gap losses.',table(['Account','Contract','Entry','Quantity','Stop','Initial risk','Premium used'],books().flatMap(k=>state[k].positions.filter(t=>t.open).map(t=>[title(k),t.symbol,money(t.buy),t.qty,money(t.stop),money(t.risk),money(t.premium)])),'No open positions in the available comparison records.')));
 }
 const flag=b=>b==null?'Unknown':b?'Online':'Offline';
+function premiumTarget(plan,trade){
+ // A spot exit plan bypasses the generic premium target in PaperEngine.
+ if(plan && Object.keys(plan).length && !plan.premium_target_pts)return 'No fixed premium target';
+ return money(trade.target);
+}
 function traces(root){
  const rows=filtered();
  root.append(panel('Signal history','Expand a signal for its saved selection scores, risk decision, order fills and exit events.',el('div',rows.length+' matching signals','pad')));
@@ -133,7 +140,7 @@ function traces(root){
  if(s.scores.length)d.append(table(['Strike','Type','LTP','Score','Spread','Delta','OI','Volume'],s.scores.map(c=>[c.strike,c.option_type,c.ltp,c.score,pct(c.spread_pct),c.delta,c.oi,c.volume])));
  if(t){
  d.append(table(['Position','Price','Source','Slippage','Time'],[['Entry',money(t.buy),t.entry_source,pct(t.entry_slip),time(t.entry)],['Exit',money(t.sell),t.exit_source,pct(t.exit_slip),time(t.exit)]]),
- table(['Quantity','Initial stop','Target','Retry','Gross','Brokerage','Taxes & fees','Net'],[[t.qty,t.initial_stop,t.target,t.retry?'Yes':'No',money(t.gross),money(t.brokerage),money(t.tax),money(t.net)]]));
+ table(['Quantity','Initial premium stop','Premium target','Retry','Gross','Brokerage','Taxes & fees','Net'],[[t.qty,money(t.initial_stop),premiumTarget(s.plan,t),t.retry?'Yes':'No',money(t.gross),money(t.brokerage),money(t.tax),money(t.net)]]));
  if(t.events.length)d.append(table(['Event','Time','Mark','From','To'],t.events.map(e=>[e.event,time(e.at),e.price,e.from,e.to])));
  }else d.append(el('p','Stage '+(s.stage||'unrecorded')+' · Estimated spot outcome '+(s.shadow_r==null?'unavailable':s.shadow_r+'R')+' · '+(s.shadow_exit||'No replay yet'),'pad'));
  const raw=el('details');raw.dataset.key=s.id+'-plan';raw.append(el('summary','Plan and sizing'),el('pre',JSON.stringify({plan:s.plan,sizing:t?.sizing},null,2)));d.append(raw);root.append(d);

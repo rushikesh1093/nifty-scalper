@@ -1,0 +1,126 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TradeMatrix | Trading Intelligence Centre</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20viewBox%3D%220%200%2032%2032%22%3E%3Crect%20width%3D%2232%22%20height%3D%2232%22%20rx%3D%228%22%20fill%3D%22%2352e3c4%22%2F%3E%3Cpath%20fill%3D%22%23081b2b%22%20d%3D%22M4%208h10v3.5h-3.3V24H7.3V11.5H4zM14%2024V8h3.2l4%206%203.8-6h3v16h-3.4V14l-3.5%205.2-3.7-5.2v10z%22%2F%3E%3C%2Fsvg%3E">
+<style>
+:root{color-scheme:dark;--ink:#edf3f8;--muted:#a2b1c6;--line:#283749;--accent:#64e1c3;--card:#121e2c}
+*{box-sizing:border-box}body{margin:0;background:#0a121e;color:var(--ink);font:14px/1.55 system-ui;font-variant-numeric:tabular-nums}
+main,header{max-width:1370px;margin:auto;padding:0 4%}header{display:flex;justify-content:space-between;align-items:center;padding-top:26px;gap:12px;flex-wrap:wrap}
+b{color:var(--accent);letter-spacing:1.6px;font-size:12px}#mode{padding:6px 13px;border:1px solid var(--line);border-radius:22px;color:var(--muted)}
+h1{font-size:clamp(27px,3.4vw,44px);letter-spacing:-1.6px;margin:26px 0 0;font-weight:610}p,small{color:var(--muted)}p{margin:5px 0 18px}a{color:var(--accent)}
+nav{display:flex;overflow:auto;gap:24px;border-bottom:1px solid var(--line);margin:24px 0}
+button{cursor:pointer;background:none;border:none;border-bottom:3px solid transparent;font:inherit;font-weight:550;color:var(--muted);padding:10px 0 14px;white-space:nowrap}
+button[aria-pressed=true],button:hover{color:var(--ink);border-color:var(--accent)}
+section,article{border:1px solid var(--line);border-radius:14px;background:var(--card);margin-bottom:18px;overflow:hidden}
+section{padding:21px}article{padding:20px;min-width:0;border-top:2px solid var(--tone)}
+h2,h3{margin:0;font-weight:600;letter-spacing:-.4px}h2{font-size:19px}h3{font-size:16px;color:var(--tone)}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px}.value{font-size:clamp(25px,2.5vw,36px);font-weight:580;letter-spacing:-1px;margin:14px 0 0}
+.pair,footer{display:flex;justify-content:space-between;gap:12px;flex-wrap:wrap;align-items:center}
+.pair{border-top:1px solid var(--line);padding-top:11px;color:var(--muted)}
+.scroll{overflow:auto;max-height:480px}table{width:100%;border-collapse:collapse;white-space:nowrap;text-align:right}
+th,td{padding:12px 14px;border-bottom:1px solid var(--line)}td:first-child,th:first-child{text-align:left;padding-left:0}th{font-weight:500;font-size:12px;color:var(--muted);position:sticky;top:0;background:var(--card)}
+.empty{padding:22px;text-align:center;border:1px dashed #34465e;border-radius:10px;color:var(--muted)}
+#warning:not(:empty){background:#392c20;border:1px solid #775733;color:#ffd39d;padding:12px 16px;border-radius:10px;margin:14px 0;white-space:pre-line}
+footer{padding:8px 0 32px;color:var(--muted);font-size:13px}select{padding:7px;background:var(--card);color:var(--ink);border-radius:5px}
+@media(max-width:750px){.grid{grid-template-columns:1fr;gap:0}nav{gap:18px}section,article{padding:15px}article{margin-bottom:12px}.value{margin-top:6px}}
+</style></head><body>
+<header><b>TradeMatrix &nbsp; / &nbsp; PAPER RESEARCH &nbsp; / &nbsp; IST</b><span id="mode">Checking workers</span></header>
+<main><h1>Trading Intelligence Centre</h1><p id="stamp">Connecting to local data</p>
+<div id="warning" role="status"></div><nav id="nav"></nav>
+<div id="content"></div>
+<footer><span>Read only &nbsp; / &nbsp; No orders or account edits</span><a download="intelligence.json" href="/status">Download snapshot</a><a href="http://127.0.0.1:8020/">Paper monitor</a><a href="http://127.0.0.1:8022/">Shadow</a></footer></main>
+<script>
+const $=id=>document.getElementById(id),books=['Original','Improved','Shadow'],tones=['#a6bbff','#64e1c3','#efbb80'];
+const tabs=['Overview','Missed trades','Quotes','Entries','Exits','Health','Daily reports','Walk-forward','System audit'];
+let active=0,d,account='All accounts';
+const rs=n=>n==null?'—':n.toLocaleString('en-IN',{style:'currency',currency:'INR'}),pct=n=>n==null?'—':n+'%',stamp=t=>t?new Date(t).toLocaleString('en-IN',{timeZone:'Asia/Kolkata',hour12:false}):'—';
+function node(parent,tag,text,cls){const n=document.createElement(tag);if(text!=null)n.textContent=text;if(cls)n.className=cls;parent.append(n);return n}
+tabs.forEach((t,i)=>{node($('nav'),'button',t).onclick=()=>{active=i;render()}});
+function panel(title,desc){const s=node($('content'),'section');node(s,'h2',title);node(s,'p',desc);return s}
+function table(title,desc,cols,rows,empty='No records in the comparison window yet.'){
+ const p=panel(title,desc);if(!rows.length){node(p,'div',empty,'empty');return}
+ const t=node(node(p,'div',null,'scroll'),'table'),h=t.createTHead().insertRow(),b=t.createTBody();
+ cols.forEach(c=>node(h,'th',c));for(const row of rows){const tr=b.insertRow();for(const v of row){const c=tr.insertCell();if(v instanceof Node)c.append(v);else c.textContent=v??'—'}}
+}
+function link(label,path){const a=document.createElement('a');a.textContent=label;a.href=path;return a}
+function render(){
+ [...$('nav').children].forEach((n,i)=>n.setAttribute('aria-pressed',i===active));
+ const main=$('content');main.replaceChildren();if(!d)return;
+ const q=d.recorder,v=d.validation;
+ if([1,3,4].includes(active)){
+ const box=node(main,'p'),sel=node(box,'select');sel.setAttribute('aria-label','Account');
+ ['All accounts',...books].forEach(k=>node(sel,'option',k));sel.value=account;sel.onchange=()=>{account=sel.value;render()}}
+ const rows=(field,fn)=>books.flatMap(k=>d.books[k]&&(account===k||account==='All accounts')?[...d.books[k][field]].reverse().map(t=>[k,...fn(t)]):[]);
+ switch(active){
+ case 0:{
+ const g=node(main,'div',null,'grid');
+ books.forEach((k,i)=>{const b=d.books[k],a=node(g,'article');a.style.setProperty('--tone',tones[i]);node(a,'h3',k+' / '+(b?rs(b.profile.capital):'Unavailable'));
+ if(!b)return;const m=b.metrics;node(a,'div',rs(m.net),'value');node(a,'p','Closed net · '+m.closed+' closed / '+m.open+' open');
+ const pair=node(a,'div',null,'pair');node(pair,'span',b.signals+' signals');node(pair,'span',m.entries+' entries');node(pair,'span','DD '+rs(m.drawdown))});
+ table('Account comparison','Shared window from '+stamp(d.since)+'. Closed P&L includes slippage, brokerage and statutory charges.',['Metric',...books],
+ [['Gross',b=>rs(b.metrics.gross)],['Charges',b=>rs(b.metrics.tax+b.metrics.brokerage)],['Profit factor',b=>b.metrics.profit_factor],['Net per trade',b=>rs(b.metrics.expectancy)],['Win rate',b=>pct(b.metrics.win_pct)],['Sizing retries closed',b=>b.metrics.retry_count],['Fallback entries',b=>b.fallback.entries],['Fallback closed net',b=>rs(b.fallback.net)]].map(([n,f])=>[n,...books.map(k=>d.books[k]?f(d.books[k]):null)]));
+ table('Matched signals','Grouped by IST minute, strategy and direction. Duplicate signals stay ambiguous.',['Minute','Strategy','Side',...books],d.matched.map(r=>[r.at,r.strategy,r.side,...books.map(k=>r[k])]));break}
+ case 1:
+ table('Rejection analysis','Hypothetical one-lot return from a fresh ask to a bid 15 minutes later, with modeled charges and slippage. Each account is counted separately.',['Account','Reason','Skipped','Priced','Winners','Net estimate'],rows('reasons',r=>[r.code,r.total,r.priced,r.wins,rs(r.net)]));
+ table('Skipped signals','The first ranked strike or an ATM proxy uses the inferred expiry. Missing observations stay blank. This benchmark ignores strategy exits and portfolio limits.',['Account','Signal','Strategy','Basis','Contract','Status','Net estimate','Reason'],rows('skipped',r=>[stamp(r.at),r.strategy,r.basis,r.contract,r.state,rs(r.net),r.reason]));
+ table('Decision counts today','Includes checks before a signal exists. These counts are separate from skipped trades.',['Account','Stage','Code','Count'],rows('gates',r=>[r.stage,r.code,r.count]));break;
+ case 2:
+ table('Option recorder · '+q.mode,(q.contracts??'—')+' contracts / '+(q.fresh??'—')+' fresh bid/ask pairs / '+(q.valid??'—')+' valid quotes / '+q.samples.toLocaleString()+' samples today. Ten-second snapshots during session hours. Select a token for recent raw samples.',['Token','Index','Expiry','Strike','Side','Spot','LTP','Bid','Ask','Spread','Age (s)','Bid qty','Ask qty','OI','Volume','Valid'],q.latest.map(r=>[link(r.token,'/quotes/'+r.token),r.name,r.expiry,r.strike,r.side,r.spot,r.ltp,r.bid,r.ask,pct(r.spread),r.age?.toFixed(1),r.bid_qty,r.ask_qty,r.oi,r.volume,r.valid?'Yes':'No']),'No samples today. Recording runs on weekdays from 09:15 to 15:30 IST.');break;
+ case 3:table('Entry quality','Delay runs from signal to fill. Drift is the paid premium above the last fresh pre-signal ask, multiplied by quantity.',['Account','Entry','Strategy','Option','Fill','Source','Delay (s)','Drift','Slippage','Selection'],rows('trades',r=>[stamp(r.entry),r.strategy,r.symbol,rs(r.buy),r.entry_source,r.delay,rs(r.drift),pct(r.entry_slip),r.fallback?'Fallback':r.retry?'Retry':'Standard']));break;
+ case 4:table('Exit efficiency','MFE and MAE use sampled bids relative to entry. Capture and giveback use gross profit. Post-exit columns show bid changes in rupees for the original quantity.',['Account','Exit','Option','Reason','Net','Samples','MFE','MAE','Capture','Giveback','+5 min','+10 min','+15 min'],rows('trades',r=>[stamp(r.exit),r.symbol,r.reason,rs(r.net),r.ticks,rs(r.mfe),rs(r.mae),pct(r.capture),rs(r.giveback),...[5,10,15].map(n=>rs(r.post[n]))]));break;
+ case 5:table('Worker health','Backend '+(d.health??'unknown')+' / '+(d.subscriptions??'—')+' subscriptions / '+q.mode+'. Evaluations reset daily.',['Worker','Latest cycle','Evaluations','Guards'],books.map(k=>[k,stamp(d.books[k]?.cycle),d.books[k]?.evaluated,d.books[k]?(d.books[k].guards.join(' · ')||'Clear'):'Unavailable']));
+ table('Weekday checks','Scheduled in IST. Missing checks are never backfilled as healthy.',['Time','Check','Observed','Outcome'],d.schedule.map(r=>[r.slot,r.task,stamp(r.check?.at),r.check?(r.check.alerts.join(' / ')||'Clear'):'Unobserved']));break;
+ case 6:table('Today','Current session in IST. A report is saved at 15:35 on weekdays.',['Account','Signals','Entries','Open','Net','Drawdown'],Object.entries(d.today).map(([k,b])=>[k,b.signals,b.metrics.entries,b.metrics.open,rs(b.metrics.net),rs(b.metrics.drawdown)]));
+ table('Report archive','Open a report for positions, fees and integrity checks.',['Day','Validation','Exclusion reasons','Report'],[...d.reports].reverse().map(r=>[r.day,r.eligible?'Included':'Excluded',r.reasons?.join(' / ')||'—',link('Open JSON','/report/'+r.day)]),'No weekday reports saved yet.');break;
+ case 8:{
+ const w=d.writer,c=d.coverage;
+ const {clock={},delivery={},history_budget:budget={}}=d.diagnostics||{};
+ const dayClock=clock.daily||{}, slots=dayClock.checks||{};
+ table('Paper entry checks','Clock recovery requires three healthy readings over about one minute. Exits remain active.',
+ ['Data gate','Healthy checks','Sync age (s)','08:45 IST','09:00 IST','09:10 IST','Journal'],
+ [[d.diagnostics?.entry_block===null?'Clear':d.diagnostics?.entry_block??'Unknown',
+ clock.readiness?.healthy_checks,clock.sync_age_s,slots['08:45'],slots['09:00'],slots['09:10'],
+ clock.journal_error??(dayClock.samples!=null?dayClock.samples+' session samples':'Awaiting sample')]]);
+ table('Clock and feed time','Estimated seconds between observations. These times exclude other entry checks.',
+ ['State','Seconds'],[...Object.entries(dayClock.seconds||{}),['Unobserved',dayClock.unknown_s]]);
+ table('Feed and candle history','Tick counts cover the last 60 seconds. Request counts cover the backend process.',
+ ['Clock offset (ms)','Future / total ticks','Subsecond future / total','Binary age (s)','Pong age (s)','History calls (1 min / 1 h)','Throttles','Cooldown (s)'],
+ [[clock.offset_ms,[clock.future_60s,clock.ticks_60s].join(' / '),[clock.subsecond_future_60s,clock.subsecond_60s].join(' / '),delivery.binary_age_s,delivery.pong_age_s,[budget.last_minute,budget.last_hour].join(' / '),budget.counts?.throttled??0,budget.cooldown_s]]);
+ table('Market data integrity','Counters cover this backend process. A sent subscription still needs a fresh quote.',
+ ['Check','Observed','Interpretation'],[
+ ['Writer',w?(w.running?'Running':'Stopped'):'Unknown',w?.commit_uncertain?'Reconcile last transaction':'Database persistence'],
+ ['Pending ticks',w?.pending,'Queue and in-flight batch'],
+ ['Quote rejects / failures',w?[w.quote_rejections??0,w.quote_failures??0].join(' / '):null,'Invalid or late packets / Redis errors'],
+ ['Future timestamps',w?.future_quotes??null,'Exchange ahead of receipt. Check Windows time sync. Included in quote rejects.'],
+ ['Dropped / rejected',w?[w.dropped,w.rejected].join(' / '):null,'Queue overflow / invalid or late ticks'],
+ ['Write failures / cache gaps',w?[w.failures,w.cache_errors].join(' / '):null,'Inspect logs and compare stored minutes'],
+ ['Expected / sent / fresh',c?[c.expected,c.sent,c.fresh].join(' / '):null,d.live?'Current strike window':'Outside session'],
+ ['Missing subscription sends',c?(c.missing.join(', ')||'None'):null,'Token IDs'],
+ ['Valid for quote filter',d.recorder.valid??null,'Fresh pair, positive LTP and spread within limit'],
+ ['Wide quotes',d.recorder.wide_tokens?.length??null,'Spread above '+(d.recorder.spread_limit??'—')+'% of midpoint. Fresh but excluded.'],
+ ['Wide spread tokens',d.recorder.wide_tokens?.join(', ')||'None','Token IDs'],
+ ['Sent without fresh bid/ask',c?(c.unpriced.join(', ')||'None'):null,'Token IDs']]);
+ table('Account reconciliation','Improved and Shadow depend on primary controls. Each ledger has its own positions.',
+ ['Account','Capital','Signals','Entries','Last cycle','Checks'],books.map(k=>{
+ const b=d.books[k];return [k,rs(b?.profile.capital),b?.signals,b?.metrics.entries,stamp(b?.cycle),
+ b?(b.guards.join(' · ')||'Clear'):'Unavailable']}));
+ table('Execution evidence','Depth compares displayed quantity with the simulated order. It does not confirm a broker fill.',
+ ['Account','Option','Signal minute','Entry age (s)','Ask depth','Exit age (s)','Bid depth'],
+ books.flatMap(k=>(d.books[k]?.trades||[]).map(t=>{
+ const s=t.sizing||{},buy=s.entry_quote,sell=s.exit_quote;
+ return [k,t.symbol,stamp(s.source_minute),buy?.age_s?.toFixed(2),buy?.depth,sell?.age_s?.toFixed(2),sell?.depth]})));
+ table('Decision log','Today in IST. Counts represent evaluations, not missed profits.',
+ ['Account','Stage','Reason','Count'],books.flatMap(k=>(d.books[k]?.gates||[]).map(g=>[k,g.stage,g.code,g.count])));
+ break}
+ case 7:table('Walk-forward validation · '+v.days+' eligible days','Select the account with the highest net over 20 eligible days, then measure the next five against Original. Ties follow account order. No account changes.',['Training start','Training end','Pick','Test start','Test end','Net','Original','Difference'],v.folds.map(r=>[r.train_from,r.train_to,r.pick,r.start,r.end,rs(r.net),rs(r.original),rs(r.delta)]),'Waiting for '+Math.max(0,v.needed-v.days)+' more eligible days.');
+ panel('Eligibility','All accounts must evaluate strategies and finish flat. The day needs all scheduled observations, a clear reconciliation and at least 350 minutes with valid option samples. Skipped days are excluded.');break;
+ }}
+async function refresh(){
+ try{const r=await fetch('/status',{cache:'no-store',signal:AbortSignal.timeout(6000)});
+ if(!r.ok)throw Error('Check the Intelligence service on port 8023 (HTTP '+r.status+'). Retrying in 30 seconds.');
+ if(!r.headers.get('content-type')?.includes('application/json'))throw Error('Unexpected Intelligence service response. Retrying in 30 seconds.');
+ const next=await r.json();
+ if(!next.books||!(Math.abs(Date.now()-Date.parse(next.updated))<100000))throw Error(next.alerts?.join(' / ')||'No fresh data');
+ d=next;$('mode').textContent=d.live?'Session window':'Outside session';$('stamp').textContent='Updated '+stamp(d.updated)+' IST · Refreshes every 30 seconds';$('warning').textContent=d.alerts.join('\n');const scroll=[...document.querySelectorAll('.scroll')].map(n=>[n.scrollLeft,n.scrollTop]);render();document.querySelectorAll('.scroll').forEach((n,i)=>n.scroll(...(scroll[i]||[0,0])));
+ }catch(e){$('mode').textContent='Unavailable';$('stamp').textContent='Waiting for local data';$('warning').textContent='Latest snapshot unavailable. '+(e instanceof SyntaxError?'Invalid snapshot from the Intelligence service.':e.message);d=null;render()}}
+refresh();setInterval(refresh,30000);
+</script></body></html>

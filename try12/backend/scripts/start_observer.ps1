@@ -7,7 +7,7 @@ function Test-PaperObserver {
         return $null -ne $status.alerts
     } catch { return $false }
 }
-if (Test-PaperObserver) { Write-Host "Observer already running at $url"; return }
+if (Test-PaperObserver) { Write-Host "TradeMatrix Observer already running at $url"; return }
 $logs = Join-Path $backend "logs"
 New-Item -ItemType Directory -Force -Path $logs | Out-Null
 $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
@@ -17,7 +17,7 @@ $worker = Start-Process -FilePath python -ArgumentList @("-X","utf8","-u","-m","
     -RedirectStandardOutput (Join-Path $logs "observer-$stamp.out.log") -RedirectStandardError $errLog
 for ($attempt = 0; $attempt -lt 30; $attempt++) {
     if ($worker.HasExited) { throw "Observer exited. Check $errLog" }
-    if (Test-PaperObserver) { Write-Host "Observer running at $url"; return }
+    if (Test-PaperObserver) { Write-Host "TradeMatrix Observer running at $url"; return }
     Start-Sleep -Seconds 1
 }
 throw "Observer startup timed out. Check $errLog"

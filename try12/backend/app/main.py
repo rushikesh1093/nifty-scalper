@@ -1,5 +1,5 @@
 """
-Nifty Scalper — FastAPI application entry point.
+TradeMatrix — FastAPI application entry point.
 """
 import logging
 from contextlib import asynccontextmanager
@@ -19,6 +19,7 @@ from app.services.trading.startup_checks import (
     StartupAssertionError, assert_paper_mode, run_startup_checks,
 )
 from app.services.market_data.market_manager import market_manager
+from app.services.market_data.entry_health import entry_block, primary_entry_block
 from app.api.routes import auth, market, instruments, trading
 from app.api.routes.report import router as report_router
 from app.api.routes.regime import router as regime_router
@@ -182,7 +183,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title=settings.APP_NAME,
-    description="Automated Nifty options scalping system",
+    description="TradeMatrix market data, research and options trading API",
     version="1.0.0",
     lifespan=lifespan,
     docs_url="/docs",
@@ -225,10 +226,23 @@ async def root():
     return {"app": settings.APP_NAME, "status": "running", "docs": "/docs"}
 
 
+@app.get("/health/entry")
+async def paper_entry_health():
+    from fastapi.responses import JSONResponse
+    try:
+        reason = await primary_entry_block()
+    except Exception:
+        reason = "health_unavailable"
+    return JSONResponse({"allowed": reason is None, "reason": reason},
+                        headers={"Cache-Control": "no-store"})
+
+
 @app.get("/health")
 async def health():
+    from app.services.market_data.tick_writer import tick_writer
+    from app.services.market_data.market_manager import market_manager
     from app.services.market_data.feed import market_feed
-    from app.services.broker.angel_client import _session
+    from app.services.broker.angel_client import _session, history_budget
     try:
         redis_ok = await redis_cache.health()
     except Exception:
@@ -245,7 +259,27 @@ async def health():
         subs = market_feed.subscription_count
     except Exception:
         subs = 0
-    status = "ok" if (redis_ok and feed_up and session_valid) else "degraded"
+    delivery = market_feed.guard.status()
+    publisher = market_manager.publisher.status()
+    recovery = market_manager.recovery
+    # A comparison-only HTTP failure is not a live socket outage. Keep
+    # missing bars and unknown recovery failures fail-closed.
+    history_errors = [v for v in recovery.values() if v.get("error")]
+    clock = market_manager.clock.status()
+    block = entry_block(redis_ok, feed_up, session_valid, delivery, publisher, clock, recovery)
+    history_pending = any(v.get("waiting_for_anchor") or v.get("pending_tail")
+                          or v.get("unconfirmed") or v.get("discrepancies")
+                          for v in recovery.values())
+    # Lifetime counters are evidence, not the current shared admission state.
+    store = history_budget.store
+    budget_state = (await store.health(settings.ANGEL_CLIENT_ID)
+                    if redis_ok and store is not None else "unavailable")
+    budget = history_budget.status()
+    budget["state"] = budget_state
+    charts = dict(market_manager.chart_seed)
+    history_bad = (history_errors or history_pending or budget_state != "ok"
+                   or budget["paused"] or charts.get("failed") or charts.get("error"))
+    status = "ok" if block is None else "degraded"
     # Free space on the drive the backend runs from: a full disk stops Postgres
     # (the ticks table grows ~1 GB a trading day). Reported, never fatal.
     from app.services.market_data.tick_retention import free_disk_gb
@@ -272,10 +306,22 @@ async def health():
         readiness = {}
     return {
         "status":          status,
+        "entry_block": block,
+        "history_status": "degraded" if history_bad else "loading" if charts.get("pending") else "ok",
+        "chart_seed": charts,
+        "history_budget": budget,
         "redis":           "ok" if redis_ok else "down",
         "feed_connected":  feed_up,
         "session_valid":   session_valid,
         "subscriptions":   subs,
+        "sent_nfo": market_feed.sent_nfo(),
+        "clock": clock,
+        "delivery_audit": market_manager.audit.status(),
+        "delivery": delivery, "publisher": publisher, "minute_recovery": recovery,
+        "writer": {**tick_writer.diagnostics(),
+                   "quote_rejections": market_manager.cache_rejections,
+                   "future_quotes": market_manager.future_quotes,
+                   "quote_failures": market_manager.cache_failures + publisher["failed"]},
         "disk_free_gb":    disk_free,
         "low_disk":        low_disk,
         "readiness":       readiness,

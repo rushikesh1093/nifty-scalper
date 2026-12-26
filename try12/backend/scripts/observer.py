@@ -82,13 +82,15 @@ async def chain(cache, now):
         ids = [str(r.token) for r in rows]
         raw = await cache.mget(["tick:" + k for k in ids]) if ids else []
         ticks = {k: json.loads(v) if v else None for k, v in zip(ids, raw)}
-        quotes = quote_checks(ticks, now, P.stale_tick_seconds, P.max_spread_pct)
+        # A tick arriving during the instrument lookup is not future-dated.
+        observed = datetime.now(IST)
+        quotes = quote_checks(ticks, observed, P.stale_tick_seconds, P.max_spread_pct)
         usable = 0
         for tick in ticks.values():
             if not tick or not fills.quote_valid(
                 tick.get("best_bid"),
                 tick.get("best_ask"),
-                fills.tick_age_seconds(tick, now),
+                fills.tick_age_seconds(tick, observed),
                 P,
             ):
                 continue
@@ -107,6 +109,11 @@ async def chain(cache, now):
             "expiries": sorted({str(r.expiry) for r in rows}),
             "lots": sorted({r.lot_size for r in rows}),
             "gaps": gaps(bars, now),
+            "completed_today": len({
+                t.replace(second=0, microsecond=0) for b in bars
+                if (t := try_normalize_candle_timestamp(b.get("timestamp")))
+                and t.date() == now.date() and in_session(t) and t < now.replace(second=0, microsecond=0)
+            }),
             "usable": usable if in_session(now) else None,
             "quotes": quotes,
         }
@@ -164,12 +171,21 @@ def health_checks(parts, now):
         or not health.get("feed_connected")
     ):
         issues.append("Check broker session, feed and Redis")
+    if health.get("history_status") == "degraded":
+        issues.append("Historical candle verification unavailable")
     if health and health.get("low_disk"):
         issues.append("Low disk space")
-    if health and health.get("subscriptions") != 173:
-        issues.append("Subscription count differs from expected 173")
+    if health and (health.get("subscriptions") or 0) < 173:
+        issues.append("Fewer than 173 core subscriptions")
     runner = parts.get("runner", {})
     for block in runner.get("blockers") or []:
+        if block.get("code") == "INSUFFICIENT_CANDLES":
+            # A normal warm-up is not a feed outage. Never suppress a real gap.
+            u = parts.get("chain", {}).get(block.get("underlying"), {})
+            elapsed = now.hour * 60 + now.minute - (9 * 60 + 15)
+            if (0 <= elapsed < 20 and u and not u.get("gaps")
+                    and u.get("completed_today", -1) >= elapsed):
+                continue
         if block.get("severity") == "blocking" and block.get("code") != "MARKET_CLOSED":
             issues.append("Current · " + str(block.get("message") or block.get("code")))
     if runner and not runner.get("runner_running"):
@@ -360,7 +376,7 @@ async def collect(app, client, cache, engine, now):
                     try:
                         tick = await cache.get("tick:" + t["token"])
                         age = fills.tick_age_seconds(
-                            json.loads(tick) if tick else None, now
+                            json.loads(tick) if tick else None, datetime.now(IST)
                         )
                     except (redis.RedisError, ValueError, TimeoutError):
                         age = None
@@ -507,7 +523,7 @@ async def lifespan(app):
             await engine.dispose()
 
 
-app = FastAPI(lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None)
+app = FastAPI(title="TradeMatrix | Paper monitor", lifespan=lifespan, openapi_url=None, docs_url=None, redoc_url=None)
 
 
 @app.get("/")

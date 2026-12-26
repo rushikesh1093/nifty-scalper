@@ -9,8 +9,9 @@ const inter = Inter({ subsets: ["latin"], variable: "--font-inter", display: "sw
 const mono  = JetBrains_Mono({ subsets: ["latin"], variable: "--font-mono", display: "swap" });
 
 export const metadata: Metadata = {
-  title:       "Nifty Scalper",
-  description: "Automated Nifty Options Scalping Dashboard",
+  title: "TradeMatrix",
+  applicationName: "TradeMatrix",
+  description: "Think in Data. Trade with Precision. Research, backtesting and paper trading for NIFTY and BANKNIFTY options.",
 };
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {

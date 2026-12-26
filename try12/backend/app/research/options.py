@@ -49,8 +49,13 @@ class Quotes:
         args = (underlying,) if where else ()
         self.q: dict = {}                     # (minute, expiry, strike, opt) -> (bid, ask)
         self.expiries: dict = defaultdict(set)
-        for minute, expiry, k, opt, bid, ask in con.execute(
-                f"select minute, expiry, strike, opt, bid, ask from opt_min{where}", args):
+        from app.research.quality import reason
+        self.quarantined = 0
+        for minute, expiry, k, opt, bid, ask, ltp in con.execute(
+                f"select minute, expiry, strike, opt, bid, ask, ltp from opt_min{where}", args):
+            if reason(minute, expiry, ltp, bid, ask):
+                self.quarantined += 1
+                continue
             t = datetime.fromisoformat(minute).time()
             if not (SESSION[0] <= t < SESSION[1]):
                 continue                       # out-of-hours snapshots are stale quotes

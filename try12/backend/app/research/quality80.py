@@ -119,7 +119,10 @@ def events(signals, labels):
                 if n == {"mom": MOM, "ema": EMA, "pm": PM}[prefix] and FALLBACKS[
                     condition
                 ](e):
-                    result.append(dict(item, sl_pct=int(stop) / 100, rule=label))
+                    retry = dict(item, sl_pct=int(stop) / 100, rule=label)
+                    if label in ("mom_normal_15", "pm_normal_15"):
+                        retry["trial_retry"] = True
+                    result.append(retry)
     return sorted(result, key=lambda e: (e["at"], e["name"] == PM, e["name"]))
 
 

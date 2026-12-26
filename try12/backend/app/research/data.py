@@ -81,12 +81,24 @@ def file_sha256(path: str) -> str:
     return h.hexdigest()
 
 
-def _candle(ts: str, o, h, l, c, v) -> Optional[dict]:
-    dt = datetime.fromisoformat(ts)
+def _candle(ts: str, o, h, l, c, v, *, invalid=None) -> Optional[dict]:
+    import math
+    try:
+        dt = datetime.fromisoformat(ts)
+        o, h, l, c, v = map(float, (o, h, l, c, v or 0))
+    except (TypeError, ValueError, OverflowError):
+        if invalid is not None:
+            invalid["timestamp_or_number"] += 1
+        return None
+    if (not all(map(math.isfinite, (o, h, l, c, v))) or v < 0
+            or not 0 < l <= min(o, c) <= max(o, c) <= h):
+        if invalid is not None:
+            invalid["ohlcv"] += 1
+        return None
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=IST)
     dt = dt.astimezone(IST)
-    if not (SESSION_OPEN <= dt.time() < SESSION_CLOSE):
+    if dt.second or dt.microsecond or dt.weekday() >= 5 or not (SESSION_OPEN <= dt.time() < SESSION_CLOSE):
         return None
     return {"timestamp": dt, "open": float(o), "high": float(h), "low": float(l),
             "close": float(c), "volume": float(v or 0)}
@@ -116,16 +128,18 @@ def load(path: str, start: Optional[date] = None, end: Optional[date] = None,
     con = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         spot: dict[date, list[dict]] = defaultdict(list)
-        bad = 0
+        invalid = defaultdict(int)
+        observed = set()
         for ts, o, h, l, c, v in con.execute(
                 "select ts, open, high, low, close, volume from candles where token=? order by ts",
                 (SPOT_TOKEN,)):
-            cd = _candle(ts, o, h, l, c, v)
+            cd = _candle(ts, o, h, l, c, v, invalid=invalid)
             if cd is None:
                 continue
-            if not (cd["low"] <= min(cd["open"], cd["close"]) and cd["high"] >= max(cd["open"], cd["close"])):
-                bad += 1
+            if cd["timestamp"] in observed:
+                invalid["duplicate"] += 1
                 continue
+            observed.add(cd["timestamp"])
             spot[cd["timestamp"].date()].append(cd)
 
         # Lock the contract before the first opening-range signal. Full-day
@@ -147,8 +161,9 @@ def load(path: str, start: Optional[date] = None, end: Optional[date] = None,
 
         vix_open: dict[date, float] = {}
         for ts, o in con.execute("select ts, open from candles where token=? order by ts", (VIX_TOKEN,)):
-            d = datetime.fromisoformat(ts).astimezone(IST).date()
-            vix_open.setdefault(d, float(o))
+            bar = _candle(ts, o, o, o, o, 0)
+            if bar is not None:
+                vix_open.setdefault(bar["timestamp"].date(), bar["open"])
     finally:
         con.close()
 
@@ -161,7 +176,9 @@ def load(path: str, start: Optional[date] = None, end: Optional[date] = None,
                         missing_minutes=FULL_SESSION_MINUTES - len(spot[d]),
                         is_expiry=d in exp) for d in kept]
     quality = {
-        "invalid_ohlc_rows_dropped": bad,
+        "invalid_ohlc_rows_dropped": invalid["ohlcv"],
+        "invalid_time_or_number": invalid["timestamp_or_number"],
+        "duplicate_minutes_dropped": invalid["duplicate"],
         "sessions_excluded_short": excluded,
         "sessions_with_missing_minutes": sum(1 for s in sessions if s.missing_minutes > 0),
         "missing_minutes_total": sum(max(0, s.missing_minutes) for s in sessions),

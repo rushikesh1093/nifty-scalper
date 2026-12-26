@@ -153,7 +153,9 @@ def test_restart_and_observe(runtime_ctx, sqlite_db, monkeypatch, trial, name, s
         await original(engine_cls())
 
     monkeypatch.setattr(engine_cls, "monitor_once", restart)
-    fixture.test_trio_roundtrip(runtime_ctx, sqlite_db, monkeypatch, trial, name, stamp)
+    fixture.test_trio_roundtrip(
+        runtime_ctx, sqlite_db, monkeypatch, "trial" if trial else "current", name, stamp
+    )
 
     async def audit():
         now = runtime_ctx.clock.now_ist()

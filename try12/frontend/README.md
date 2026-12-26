@@ -1,4 +1,8 @@
-This is a [Next.js](https://nextjs.org) project bootstrapped with [`create-next-app`](https://nextjs.org/docs/app/api-reference/cli/create-next-app).
+# TradeMatrix frontend
+
+**Think in Data. Trade with Precision.**
+
+The Next.js dashboard brings market data, strategy research, backtesting and paper account monitoring into one workspace.
 
 ## Getting Started
 
