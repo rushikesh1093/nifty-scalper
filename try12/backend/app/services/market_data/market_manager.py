@@ -339,6 +339,9 @@ class MarketManager:
         self._watch_tokens = set()
         self._watch_expiry = {}
         self._watch_task = None
+        self._futures_task = None
+        self._future_expiries = {}
+        self._anchors = []
 
     async def _refresh_instruments(self, db: AsyncSession) -> None:
         try:
@@ -408,13 +411,13 @@ class MarketManager:
         # 5c. Nearest-expiry index futures: the spot index carries no volume, and
         # the ORB rule reads volume off the future. Published as fut_token:<NAME>.
         fut_tokens = await self._nearest_futures()
+        await self._publish_futures(fut_tokens, datetime.now(IST))
         for f_token, f_symbol, f_name in fut_tokens:
             tick_writer.register_symbol(f_token, f_symbol)
             try:
                 await self._seed_one_token_exchange(f_token, f_symbol, "NFO")
             except Exception as exc:
                 logger.warning("Futures OHLC seed error for %s: %s", f_symbol, exc)
-            await redis_cache.set(f"fut_token:{f_name}", f_token, ttl=86400)
 
         # 5d. Option watchlist history in the BACKGROUND: ~170 tokens at AngelOne's
         # rate limit take minutes, only the option charts read it, and the spot /
@@ -447,11 +450,13 @@ class MarketManager:
 
         # 9. Start WebSocket feed
         anchors = spot_tokens + [(token, symbol, "NFO") for token, symbol, _ in fut_tokens]
+        self._anchors = anchors
         market_feed.guard.configure(anchors)
         self.clock.track(anchors)
         self.publisher.start()
         await market_feed.start()
         self._watch_task = asyncio.create_task(self._follow_spot())
+        self._futures_task = asyncio.create_task(self._follow_futures())
         self._repair_task = asyncio.create_task(self._repair_minutes(anchors))
         self._option_repair_task = asyncio.create_task(self._repair_options())
         logger.info("=== MarketManager startup complete ===")
@@ -517,7 +522,9 @@ class MarketManager:
             until = datetime.combine(now.date(), SESSION_CLOSE, IST) + timedelta(minutes=5)
             if now.weekday() >= 5 or now.time() < SESSION_OPEN or now > until:
                 continue
-            for token, symbol, exchange in anchors:
+            for token, symbol, exchange in tuple(anchors):
+                if (token, symbol, exchange) not in anchors:
+                    continue
                 # Publish one completed check. Do not mix the previous HTTP
                 # failure with the next check's partially updated fields.
                 status = dict(self.recovery.get(symbol, {"recovered": 0}))
@@ -530,9 +537,14 @@ class MarketManager:
                     if isinstance(exc, httpx.HTTPStatusError):
                         status["http_status"] = exc.response.status_code
                     logger.warning("Minute recovery deferred for %s (%s)", symbol, type(exc).__name__)
-                self.recovery[symbol] = status
+                if (token, symbol, exchange) in anchors:
+                    self.recovery[symbol] = status
 
     async def shutdown(self):
+        if self._futures_task:
+            self._futures_task.cancel()
+            await asyncio.gather(self._futures_task, return_exceptions=True)
+            self._futures_task = None
         if self._option_repair_task:
             self._option_repair_task.cancel()
             await asyncio.gather(self._option_repair_task, return_exceptions=True)
@@ -1048,12 +1060,69 @@ class MarketManager:
             cache[token] = lot
         return lot
 
-    async def _nearest_futures(self) -> list[tuple[str, str, str]]:
+    async def _follow_futures(self):
+        # Independent of spot movement, option discovery and socket availability.
+        while True:
+            try:
+                await self._refresh_futures(datetime.now(IST))
+            except Exception:
+                logger.exception("Futures renewal failed; retrying in 60 seconds")
+            await asyncio.sleep(60)
+
+    async def _publish_futures(self, rows, now):
+        if self._future_expiries is None:
+            return  # A failed query is not evidence that contracts disappeared.
+        for name in {"NIFTY", "BANKNIFTY"} - {name for _, _, name in rows}:
+            await redis_cache.delete(f"fut_token:{name}")
+        for token, _, name in rows:
+            # Bridge long weekends, but never carry an expired contract forward.
+            end = datetime.combine(self._future_expiries[token] + timedelta(days=1),
+                                   datetime.min.time(), IST)
+            ttl = min(4 * 86400, int((end - now).total_seconds()))
+            if ttl > 0:
+                await redis_cache.set(f"fut_token:{name}", token, ttl=ttl)
+
+    async def _refresh_futures(self, now):
+        if now.weekday() >= 5 or (now.hour, now.minute) < (8, 30) or now.time() >= SESSION_CLOSE:
+            return
+        rows = await self._nearest_futures(now.date())
+        if self._future_expiries is None:
+            return
+        old = {t: s for t, s, ex in self._anchors if ex == "NFO"}
+        current = {t: s for t, s, _ in rows}
+        changed = [(t, s) for t, s in current.items() if old.get(t) != s]
+        for token, symbol in changed:
+            tick_writer.register_symbol(token, symbol)
+        missing = sorted(current.keys() - set(market_feed.sent_nfo()))
+        if missing:
+            await market_feed.send_subscribe("NFO", missing)
+        await self._publish_futures(rows, now)
+        if old == current:
+            return  # Never reset live feed/clock evidence on an ordinary renewal.
+        stale = sorted(old.keys() - current.keys())
+        if stale:
+            await market_feed.send_unsubscribe("NFO", stale)
+        spots = [row for row in self._anchors if row[2] != "NFO"]
+        self._anchors[:] = spots + [(t, s, "NFO") for t, s in current.items()]
+        for symbol in set(old.values()) - set(current.values()):
+            self.recovery.pop(symbol, None)
+        market_feed.guard.configure(self._anchors)
+        self.clock.track(self._anchors)
+        logger.info("Futures anchors refreshed for %s: %s", now.date(), current)
+        for token, symbol in changed:
+            try:
+                await self._seed_one_token_exchange(token, symbol, "NFO")
+            except Exception as exc:
+                logger.warning("Futures rollover seed failed for %s (%s)", symbol, type(exc).__name__)
+
+    async def _nearest_futures(self, as_of=None) -> list[tuple[str, str, str]]:
         """(token, symbol, underlying) of the nearest-expiry NIFTY / BANKNIFTY
         index future in the synced instrument master; [] on any error."""
         from sqlalchemy import select
         from app.db.models.instrument import Instrument, InstrumentType
         out: list[tuple[str, str, str]] = []
+        as_of = as_of or datetime.now(IST).date()
+        expiries = {}
         try:
             async with AsyncSessionLocal() as db:
                 for name in ("NIFTY", "BANKNIFTY"):
@@ -1061,17 +1130,22 @@ class MarketManager:
                         select(Instrument).where(
                             Instrument.name == name,
                             Instrument.instrument_type == InstrumentType.FUTIDX,
-                            Instrument.expiry >= date.today(),
-                        ).order_by(Instrument.expiry).limit(1)
+                            Instrument.exchange == "NFO",
+                            Instrument.is_active.is_(True),
+                            Instrument.expiry >= as_of,
+                        ).order_by(Instrument.expiry, Instrument.token).limit(1)
                     )).scalar_one_or_none()
                     if row is not None:
                         out.append((row.token, row.symbol, name))
-                        logger.info("Futures for %s volume: %s (%s)", name, row.symbol, row.token)
+                        expiries[row.token] = row.expiry
                     else:
                         logger.warning("No %s index future in the instrument master — "
                                        "ORB volume rule will not be checked", name)
         except Exception as exc:
             logger.warning("Futures lookup failed: %s", exc)
+            self._future_expiries = None
+            return []
+        self._future_expiries = expiries
         return out
 
     # ── Dynamic subscription management ──────────────────────────────────────
