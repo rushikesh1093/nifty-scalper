@@ -104,7 +104,7 @@ function SpotCard({ token, label }: { token: string; label: string }) {
 const FEED_CHIP: Record<FeedStatusKind, { status: ConnectionStatus; label: string }> = {
   unknown:      { status: "polling",      label: "ticks —" },
   connecting:   { status: "reconnecting", label: "ticks connecting" },
-  live:         { status: "live",         label: "ticks live" },
+  live:         { status: "live",         label: "tick socket connected" },
   reconnecting: { status: "reconnecting", label: "ticks reconnecting" },
   down:         { status: "error",        label: "feed disconnected" },
 };

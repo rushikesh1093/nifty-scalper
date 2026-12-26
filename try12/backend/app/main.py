@@ -270,6 +270,15 @@ async def health():
     history_pending = any(v.get("waiting_for_anchor") or v.get("pending_tail")
                           or v.get("unconfirmed") or v.get("discrepancies")
                           for v in recovery.values())
+    # Lifetime counters are evidence, not the current shared admission state.
+    store = history_budget.store
+    budget_state = (await store.health(settings.ANGEL_CLIENT_ID)
+                    if redis_ok and store is not None else "unavailable")
+    budget = history_budget.status()
+    budget["state"] = budget_state
+    charts = dict(market_manager.chart_seed)
+    history_bad = (history_errors or history_pending or budget_state != "ok"
+                   or budget["paused"] or charts.get("failed") or charts.get("error"))
     status = "ok" if block is None else "degraded"
     # Free space on the drive the backend runs from: a full disk stops Postgres
     # (the ticks table grows ~1 GB a trading day). Reported, never fatal.
@@ -298,8 +307,9 @@ async def health():
     return {
         "status":          status,
         "entry_block": block,
-        "history_status": "degraded" if history_errors or history_pending else "ok",
-        "history_budget": history_budget.status(),
+        "history_status": "degraded" if history_bad else "loading" if charts.get("pending") else "ok",
+        "chart_seed": charts,
+        "history_budget": budget,
         "redis":           "ok" if redis_ok else "down",
         "feed_connected":  feed_up,
         "session_valid":   session_valid,

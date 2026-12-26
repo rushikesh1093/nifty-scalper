@@ -134,8 +134,11 @@ function Results({data}:{data:Report}){
 }
 async function request(path:string,options?:RequestInit){
  const res=await fetch(api+path,{cache:"no-store",...options});
- if(!res.ok){const err=await res.json();throw Error(typeof err.detail==="string"?err.detail:"Check research settings.")}
- return res.json()
+ const offline="Strategy Lab is unavailable. Check port 8021 in Workspace.";
+ if(!res.headers.get("content-type")?.includes("application/json")) throw Error(offline);
+ const result=await res.json().catch(()=>{throw Error("Strategy Lab returned an invalid response.")});
+ if(!res.ok) throw Error(typeof result?.detail==="string"?result.detail:res.status>=500?offline:"Check research settings.");
+ return result;
 }
 export default function StrategyLab(){
  const [q,set]=useState(base);
@@ -153,7 +156,7 @@ export default function StrategyLab(){
         const studies:Meta[]=await request("");list(studies);
         const key=id||studies[0]?.id;
         if(key){const result:Report=await request("/"+key);show(result);set(result.config);toggle(false)}
-    }catch(e){warn(e instanceof TypeError?"Strategy Lab is offline. Check Workspace for service health.":String(e))}
+    }catch(e){warn(e instanceof TypeError?"Strategy Lab is offline. Check Workspace for service health.":e instanceof Error?e.message:String(e))}
     finally{wait(false)}
  }
  useEffect(()=>{void load()},[]); // eslint-disable-line react-hooks/exhaustive-deps

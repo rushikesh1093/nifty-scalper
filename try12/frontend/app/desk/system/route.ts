@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
 import path from "node:path";
+import { directStatus } from "./status";
 
 export const dynamic = "force-dynamic";
 export async function GET() {
@@ -9,6 +10,8 @@ export async function GET() {
     if (!(Math.abs(Date.now() - Date.parse(data.updated)) < 45000)) throw Error();
     return Response.json(data, {headers: {"Cache-Control": "no-store"}});
   } catch {
-    return Response.json({detail: "Supervisor unavailable. Run start.ps1."}, {status: 503});
+    // An operator can start the services independently. Do not infer a
+    // supervisor, automatic recovery or database connectivity from that.
+    return Response.json(await directStatus(), {headers: {"Cache-Control":"no-store"}});
   }
 }

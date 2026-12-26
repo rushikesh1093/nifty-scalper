@@ -115,9 +115,12 @@ function render(){
  panel('Eligibility','All accounts must evaluate strategies and finish flat. The day needs all scheduled observations, a clear reconciliation and at least 350 minutes with valid option samples. Skipped days are excluded.');break;
  }}
 async function refresh(){
- try{const r=await fetch('/status',{cache:'no-store',signal:AbortSignal.timeout(6000)});const next=await r.json();
+ try{const r=await fetch('/status',{cache:'no-store',signal:AbortSignal.timeout(6000)});
+ if(!r.ok)throw Error('Check the Intelligence service on port 8023 (HTTP '+r.status+'). Retrying in 30 seconds.');
+ if(!r.headers.get('content-type')?.includes('application/json'))throw Error('Unexpected Intelligence service response. Retrying in 30 seconds.');
+ const next=await r.json();
  if(!next.books||!(Math.abs(Date.now()-Date.parse(next.updated))<100000))throw Error(next.alerts?.join(' / ')||'No fresh data');
  d=next;$('mode').textContent=d.live?'Session window':'Outside session';$('stamp').textContent='Updated '+stamp(d.updated)+' IST · Refreshes every 30 seconds';$('warning').textContent=d.alerts.join('\n');const scroll=[...document.querySelectorAll('.scroll')].map(n=>[n.scrollLeft,n.scrollTop]);render();document.querySelectorAll('.scroll').forEach((n,i)=>n.scroll(...(scroll[i]||[0,0])));
- }catch(e){$('mode').textContent='Unavailable';$('warning').textContent='Latest snapshot unavailable. '+e.message;d=null;render()}}
+ }catch(e){$('mode').textContent='Unavailable';$('stamp').textContent='Waiting for local data';$('warning').textContent='Latest snapshot unavailable. '+(e instanceof SyntaxError?'Invalid snapshot from the Intelligence service.':e.message);d=null;render()}}
 refresh();setInterval(refresh,30000);
 </script></body></html>

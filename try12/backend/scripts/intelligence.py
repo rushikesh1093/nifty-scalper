@@ -19,7 +19,7 @@ import redis.asyncio as redis
 import uvicorn
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
-from sqlalchemy import select
+from sqlalchemy import select, text
 
 from app.core.config import settings
 from app.db.models.paper_trade import PaperPosition
@@ -236,7 +236,8 @@ async def fetch(client, key):
     try:
         response = await client.get("http://127.0.0.1:" + URLS[key])
         response.raise_for_status()
-        return response.json()
+        data = response.json()
+        return data if isinstance(data, dict) else {}
     except (httpx.HTTPError, ValueError):
         return {}
 
@@ -338,7 +339,9 @@ def health(parts, books, cap, now):
             "Waiting for weekday session",
         ):
             issues.append(k + " worker paused or unavailable")
-    if not monitor.get("runner", {}).get("runner_running"):
+    if not monitor:
+        issues.append("Original runner status unknown while monitor is offline")
+    elif not monitor.get("runner", {}).get("runner_running"):
         issues.append("Original runner unavailable")
     issues.extend(str(x) for x in monitor.get("alerts", []))
     if (
@@ -727,18 +730,29 @@ def build(root, parts, books, cap, since, now):
     }
 
 
+async def comparison_start(parts, engines):
+    """Recover the shared window from existing books without launching workers."""
+    starts, saved = [], []
+    for key, engine in zip(("trial", "shadow"), engines, strict=True):
+        stamp = parts[key].get("since")
+        if not stamp:
+            async with trial(engine) as db:
+                stamp = await db.scalar(text("SELECT since FROM comparison WHERE id=1"))
+            saved.append(key)
+        if not stamp:
+            raise RuntimeError("Waiting for comparison start")
+        starts.append(local(stamp))
+    return max(starts), saved
+
+
 async def watch(state, client, engines):
-    since = None
     while not state.capture:
         await asyncio.sleep(0.2)
     while True:
         try:
             results = await asyncio.gather(*(fetch(client, k) for k in URLS))
             parts = dict(zip(URLS, results, strict=True))
-            if parts["shadow"].get("since") and parts["trial"].get("since"):
-                since = max(local(parts[k]["since"]) for k in ("shadow", "trial"))
-            if not since:
-                raise RuntimeError("Waiting for comparison start")
+            since, saved = await comparison_start(parts, engines)
             now = datetime.now(IST)
             sources = [primary(), *(trial(e) for e in engines)]
             found = await asyncio.gather(
@@ -753,9 +767,14 @@ async def watch(state, client, engines):
                 for label, b in zip(BOOKS, found, strict=True)
                 if isinstance(b, dict)
             }
-            state.data = await asyncio.to_thread(
+            data = await asyncio.to_thread(
                 build, ROOT, parts, books, state.capture, since, now
             )
+            data["saved_sources"] = saved
+            if saved:
+                data["alerts"].insert(0, "Using saved ledgers for " + ", ".join(saved)
+                                      + ". Live comparison unavailable.")
+            state.data = data
         except Exception as e:
             LOG.exception("Snapshot unavailable")
             state.data = {

@@ -87,6 +87,30 @@ def _closed_session_rows(candles: list[dict]) -> list[dict]:
     return [rows[t] for t in sorted(rows)]
 
 
+def _chart_end(now, spot_closes):
+    """Use matching complete broker sessions only for off-session option charts."""
+    end = _history_end(now)
+    if end.date() == now.astimezone(IST).date():
+        return end
+    last = spot_closes.get("NIFTY")
+    if (last and last == spot_closes.get("BANKNIFTY") and last < end
+            and end - last <= timedelta(days=SEED_LOOKBACK_DAYS)):
+        return last
+    return end
+
+
+def _complete_close(candles):
+    rows = _closed_session_rows(candles)
+    if rows:
+        last = try_normalize_candle_timestamp(rows[-1]["timestamp"])
+        opening = datetime.combine(last.date(), SESSION_OPEN, IST)
+        closing = datetime.combine(last.date(), SESSION_CLOSE, IST)
+        count = (closing - opening) // timedelta(minutes=1)
+        if len(rows) >= count and try_normalize_candle_timestamp(rows[-count]["timestamp"]) == opening:
+            return last
+    return None
+
+
 async def fill_ohlc_gaps(candles: list[dict], exchange: str) -> int:
     """Write REST history into the ohlc table for minutes it does not have yet.
     Minutes lost while the backend was down or the feed dropped otherwise stay
@@ -299,6 +323,8 @@ class MarketManager:
         self.publisher = TickPublisher(redis_cache)
         self._repair_task = None
         self.recovery = {}
+        self.chart_seed = {}
+        self._broker_closes = {}
         self.clock = ClockHealth()
         self.audit = DeliveryAudit()
         self._watch_symbols = {}
@@ -368,6 +394,7 @@ class MarketManager:
             (settings.NIFTY_TOKEN,    "NIFTY",     "NSE"),
             (settings.BANKNIFTY_TOKEN,"BANKNIFTY", "NSE"),
         ]
+        self._broker_closes.clear()
         for s_token, s_name, s_exchange in spot_tokens:
             tick_writer.register_symbol(s_token, s_name)
             try:
@@ -480,6 +507,7 @@ class MarketManager:
         except asyncio.CancelledError:
             raise
         except Exception as exc:                 # never takes the app down
+            self.chart_seed["error"] = type(exc).__name__
             logger.warning("Background option history seed failed: %s", exc)
 
     async def _repair_minutes(self, anchors):
@@ -737,7 +765,9 @@ class MarketManager:
         """
         Load watchlist history through the latest closed market minute into Redis.
         """
-        end = _history_end(datetime.now(IST))
+        end = _chart_end(datetime.now(IST), self._broker_closes)
+        self.chart_seed = dict(session=end.date().isoformat(), total=len(watchlist),
+                               pending=len(watchlist), failed=0, loaded=0)
         from_dt = f"{end.date()} 09:15"
         to_dt = end.strftime("%Y-%m-%d %H:%M")
 
@@ -750,9 +780,12 @@ class MarketManager:
                 await asyncio.sleep(min(10., max(1., history_budget.until - history_budget.clock())))
             try:
                 await self._seed_one_token(token, symbol, from_dt, to_dt)
+                self.chart_seed["loaded"] += 1
             except Exception as exc:
+                self.chart_seed["failed"] += 1
                 logger.warning("Chart seed for %s failed (%s)", token, type(exc).__name__)
                 failed.append(token)
+            self.chart_seed["pending"] -= 1
         errors = len(failed)
         if failed:
             logger.warning("Option history missing for %s: %s", end.date(), ", ".join(failed))
@@ -898,6 +931,8 @@ class MarketManager:
                     for row in candles
                 ]
                 candle_dicts = await self._rest_candles_to_feed_units(token, exchange, candle_dicts)
+                if exchange == "NSE" and symbol in ("NIFTY", "BANKNIFTY"):
+                    self._broker_closes[symbol] = _complete_close(candle_dicts)
                 logger.info(
                     "Seeded %d candles for %s (%s/%s) from AngelOne REST",
                     len(candle_dicts), symbol, exchange, token,

@@ -13,6 +13,35 @@ AT = datetime(2026, 12, 21, 10, 0, tzinfo=c.IST)
 ITEM = ("NIFTY", "123", "2026-12-29", 22600, "CE", 65)
 
 
+async def test_saved_comparison_window(tmp_path):
+    import sqlite3
+    engines = []
+    try:
+        for i in range(2):
+            path = tmp_path / f"book-{i}.sqlite3"
+            with closing(sqlite3.connect(path)) as db:
+                db.execute("CREATE TABLE comparison (id INTEGER PRIMARY KEY, since TEXT)")
+                db.execute("INSERT INTO comparison VALUES(1,?)", ((AT + timedelta(hours=i)).isoformat(),))
+                db.commit()
+            engines.append(c.readonly(path))
+        sources = {"trial": {}, "shadow": {}}
+        assert await c.comparison_start(sources, engines) == (AT + timedelta(hours=1), ["trial", "shadow"])
+        sources["trial"]["since"] = (AT + timedelta(hours=2)).isoformat()
+        assert await c.comparison_start(sources, engines) == (AT + timedelta(hours=2), ["shadow"])
+        sources["shadow"]["since"] = AT.isoformat()
+        assert await c.comparison_start(sources, engines) == (AT + timedelta(hours=2), [])
+    finally:
+        for engine in engines:
+            await engine.dispose()
+
+
+async def test_missing_worker_returns_empty_status():
+    for response in (httpx.Response(500, text="Internal Server Error"),
+                     httpx.Response(200, text="Internal Server Error"), httpx.Response(200, json=[])):
+        async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
+            assert await c.fetch(client, "trial") == {}
+
+
 def quote(at, bid=100, age=0):
     return {
         "best_bid": bid,

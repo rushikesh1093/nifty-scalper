@@ -56,6 +56,14 @@ def history_key(client):
     return "angel:history:v1:" + hashlib.sha256(code.encode()).hexdigest()
 
 
+def _matches_checkpoint(key, payload):
+    # Diagnostics must never create, repair or advance a budget.
+    uri = CHECKPOINT_DB.as_uri() + "?mode=ro"
+    with closing(sqlite3.connect(uri, uri=True, timeout=.1)) as db:
+        return db.execute("SELECT 1 FROM budgets WHERE client=? AND payload=?",
+                          (key, payload)).fetchone() is not None
+
+
 class Admission(NamedTuple):
     wait: float
     cooldown: float
@@ -99,6 +107,42 @@ class HistoryStore:
     def __init__(self, connection=_redis):
         self.connection = connection
         self.publisher = uuid.uuid4().hex
+
+    async def health(self, client):
+        """Read current shared state without reserving a request or pruning usage."""
+        if not client or not client.strip():
+            return "identity_missing"
+        key = history_key(client)
+        try:
+            async with asyncio.timeout(.75):
+                redis = self.connection()
+                for attempt in range(3):
+                    if attempt:
+                        await asyncio.sleep(.025)
+                    original = await redis.get(key)
+                    if original is None:
+                        return "recovery_required"
+                    raw = original.decode() if isinstance(original, bytes) else original
+                    if not await asyncio.to_thread(_matches_checkpoint, key, raw):
+                        # A writer may be between SQLite commit and Redis EXEC.
+                        continue
+                    sec, usec = await redis.time()
+                    if await redis.get(key) != original:
+                        continue
+                    now = sec + usec / 1e6
+                    state = json.loads(raw)
+                    if state.get("dispatched") and state["busy"] <= now:
+                        return "recovery_required"
+                    if state["until"] > now:
+                        return "cooldown"
+                    if any(t > now for t in state["feeds"].values()):
+                        return "paused"
+                    return "ok"
+                return "recovery_required"
+        except (sqlite3.Error, ValueError, KeyError, TypeError):
+            return "recovery_required"
+        except Exception:
+            return "unavailable"
 
     async def enroll(self, key, *, verified_idle=False):
         """Offline first enrollment only. Never called by a worker or on restart."""
