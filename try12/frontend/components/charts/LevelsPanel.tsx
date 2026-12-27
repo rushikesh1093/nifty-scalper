@@ -110,9 +110,9 @@ export function LevelsPanel({ className }: { className?: string }) {
           return (
             <div data-testid="levels-panel" data-level-count={data.levels.length} className="-mx-3 -mt-3">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 border-b border-border px-3 py-2 text-micro text-text-3">
-                <span>Spot <PriceText value={spot} className="text-text-1" /></span>
+                <span>{typeof liveSpot === "number" && liveSpot > 0 ? "Last tick" : "Levels reference"} <PriceText value={spot} className="text-text-1" /></span>
                 <span>{data.meta.resampled_bars} bars · {data.meta.span_days}d · {data.meta.candle_source}</span>
-                <span>as of {formatIst(data.as_of, { seconds: false })}</span>
+                <span>Levels calculated {formatIst(data.as_of, { seconds: false })}</span>
               </div>
               <div className="max-h-[420px] overflow-y-auto">
                 <table className="data-table [&_td]:!px-2 [&_th]:!px-2">

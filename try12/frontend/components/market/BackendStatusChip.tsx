@@ -1,5 +1,6 @@
 "use client";
 import { useQuery } from "@tanstack/react-query";
+import { backendWarning } from "@/lib/backendWarning";
 import { healthCheck } from "@/lib/api";
 import { ApiError, ROOT_BASE } from "@/lib/http";
 import { queryKeys } from "@/lib/queryKeys";
@@ -43,26 +44,26 @@ export function BackendStatusChip() {
   } else if (isPending || !data) {
     chip = <Badge caps={false} intent="neutral" status="pending">API …</Badge>;
   } else {
-    const redisDown = data.redis === "down" || data.redis === false;
+    const warning = backendWarning(data);
     const title = `status ${data.status} · ${Object.entries(data)
-      .filter(([k]) => k !== "status")
+      .filter(([k,v]) => k !== "status" && v != null && typeof v !== "object")
       .map(([k, v]) => `${k}=${String(v)}`)
       .join(" · ")}`;
     const disk = typeof data.disk_free_gb === "number" ? data.disk_free_gb : null;
-    chip = redisDown ? (
-      <Badge caps={false} intent="warning" dot status="degraded" title={title}>API ok · Redis down</Badge>
-    ) : data.low_disk ? (
+    chip = data.low_disk ? (
       <Badge caps={false} intent="negative" dot status="low-disk"
              title={`${title} — a full disk stops the database. Free space on the backend's drive.`}>
-        API ok · Disk {disk !== null ? `${disk.toFixed(1)} GB` : "low"}
+        {warning ?? "Low disk"} · Disk {disk !== null ? `${disk.toFixed(1)} GB` : "low"}
       </Badge>
+    ) : warning ? (
+      <Badge caps={false} intent="warning" dot status="degraded" title={title}>{warning}</Badge>
     ) : (
       <Badge caps={false} intent="positive" dot status="ok" title={title}>API ok</Badge>
     );
   }
 
   return (
-    <div role="status" aria-live="polite" className="flex items-center px-3" data-testid="backend-chip">
+    <div role="status" aria-live="polite" className="flex items-center whitespace-normal px-3" data-testid="backend-chip">
       {chip}
     </div>
   );

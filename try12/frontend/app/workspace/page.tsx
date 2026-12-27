@@ -1,5 +1,8 @@
 "use client";
 import { useQuery } from "@tanstack/react-query";
+import { backendWarning, originalStatus } from "@/lib/backendWarning";
+import { queryKeys } from "@/lib/queryKeys";
+import { healthCheck } from "@/lib/api";
 import { useState } from "react";
 import { Activity, ChevronDown, CircleCheck, TriangleAlert } from "lucide-react";
 
@@ -24,7 +27,11 @@ export default function Workspace() {
       return r.json();
     }
   });
-  const services=Object.entries(data?.services??{});
+  // Observe the header's shared health query without starting another poll.
+  const health = useQuery({queryKey:queryKeys.health, queryFn:healthCheck, enabled:false});
+  const warning = health.isError ? "Health unavailable" : health.data ? backendWarning(health.data) : "Checking health";
+  const services=Object.entries(data?.services??{}).map(([name,service]): [string,Service] =>
+    name === "Original" ? [name,{...service,status:originalStatus(service.status,warning)}] : [name,service]);
   const warnings=services.filter(([,s])=>s.status!=="Ready");
   const ok=!!data && !isError && (data.direct || data.dependencies) && !data.paused && !warnings.length;
   const [panel,title]=panes[index];
