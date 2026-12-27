@@ -1,7 +1,7 @@
 from datetime import time
 from typing import ClassVar, Optional
 
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
@@ -139,9 +139,7 @@ class Settings(BaseSettings):
     BACKTEST_MAX_ARTIFACT_FILES: int = 200
     BACKTEST_MAX_LAUNCH_RANGE_DAYS: int = 90
 
-    class Config:
-        env_file = ".env"
-        env_file_encoding = "utf-8"
+    model_config = SettingsConfigDict(env_file=".env", env_file_encoding="utf-8")
 
 
 settings = Settings()

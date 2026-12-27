@@ -344,6 +344,8 @@ async def _entry_refusal():
         reason = await asyncio.wait_for(probe(), timeout=1.0)
     except Exception:
         reason = "health_unavailable"
+    from app.services.trading import decision_evidence
+    decision_evidence.health(reason)
     if reason is None:
         return None
     return _no(Stage.RISK_GATE, ReasonCode.FEED_UNAVAILABLE,

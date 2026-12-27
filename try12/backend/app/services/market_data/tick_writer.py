@@ -83,7 +83,7 @@ class CandleBuilder:
                 self._candles[token] = self._new_candle(tick, now, base=base)
             else:
                 # Update running candle
-                c["_quality"].add(tick.received_at)
+                c["_quality"].add(tick.received_at, tick.exchange_ts)
                 c["high"]   = max(c["high"],  tick.ltp)
                 c["low"]    = min(c["low"],   tick.ltp)
                 c["close"]  = tick.ltp
@@ -94,7 +94,7 @@ class CandleBuilder:
             self._candles[token] = self._new_candle(tick, now)
 
         if "_quality" not in self._candles[token]:
-            self._candles[token]["_quality"] = MinuteQuality(now, tick.received_at, previous)
+            self._candles[token]["_quality"] = MinuteQuality(now, tick.received_at, previous, tick.exchange_ts)
         return completed
 
     @staticmethod

@@ -15,6 +15,32 @@ from app.services.market_data.timestamps import IST
 
 logger = logging.getLogger(__name__)
 
+MAX_SYNC_AGE = 600
+
+
+def _burst(total, future):
+    return future >= 10 and future * 100 >= total
+
+
+def _window_burst(rows, sec):
+    total = future = 0
+    for row in reversed(rows):
+        if sec - row[0] >= 60:
+            break
+        total += row[1]
+        future += row[2]
+    return _burst(total, future)
+
+
+def _lead_stats(values):
+    values = sorted(values)
+    if not values:
+        return {}
+    return dict(sample_size=len(values), median_lead_ms=round(values[len(values)//2], 3),
+                p95_lead_ms=round(values[int(.95*(len(values)-1))], 3),
+                max_lead_ms=round(values[-1], 3))
+
+
 
 def parse_status(text):
     def value(label):
@@ -31,7 +57,7 @@ def parse_status(text):
     code = int(error[1], 16 if error[1].lower().startswith("0x") else 10)
     synced = (value("Leap Indicator") in (0, 1, 2) and 0 < value("Stratum") < 16
               and code == 0
-              and 0 <= age <= 600)
+              and 0 <= age <= MAX_SYNC_AGE)
     return dict(offset_ms=offset, sync_age_s=age, synced=synced, sync_error=code,
                 warning=not synced or abs(offset) >= 50)
 
@@ -55,13 +81,17 @@ class ClockHealth:
         self.last_probe = None
         self.last_step = None
         self.recovery = None
+        self.sync_observed = None
+        self.last_disagreement = None
+        self.anchor_names = {}
 
     def track(self, anchors):
-        self.streams = {str(token): deque(maxlen=61) for token, _, _ in anchors}
+        self.anchor_names = {str(token): name for token, name, _ in anchors}
+        self.streams = {token: deque(maxlen=61) for token in self.anchor_names}
         if self.recovery:
             self.recovery.reset()
 
-    def probe(self):
+    def probe(self, *, advance=True):
         # Independent of broker timestamps. A wall-clock step invalidates a
         # previous offset estimate, even when the time service reports success.
         now = time.monotonic()
@@ -71,7 +101,18 @@ class ClockHealth:
             delta = (wall - wall0) - (now - mono0)
             if abs(delta) >= .05:
                 self.last_step = (now, round(delta * 1000, 3))
-        self.last_probe = (now, wall)
+                if self.recovery:
+                    self.recovery.reset()
+        # Status reads can invalidate evidence, never move the reference point.
+        if advance:
+            self.last_probe = (now, wall)
+
+    def _sync_age(self, now):
+        age = self.sample.get("sync_age_s")
+        if age is None or self.sync_observed is None:
+            return age
+        return age + max(0, now - self.sync_observed)
+
 
     def record(self, tick):
         sec = int(time.monotonic())
@@ -80,24 +121,35 @@ class ClockHealth:
         b = self.buckets[-1]
         b[1] += 1
         ahead = (tick.exchange_ts or 0) - tick.received_at.timestamp() * 1000
+        precise = bool(tick.exchange_ts and tick.exchange_ts % 1000)
         samples = self.streams.get(str(tick.token))
         if samples is not None:
             if not samples or samples[-1][0] != sec:
-                samples.append([sec, 0, 0, 0, 0, []])
+                samples.append([sec, 0, 0, 0, 0, [], 0])
             samples[-1][1] += 1
             samples[-1][2] += int(ahead > 0)
             samples[-1][3] += int(not tick.exchange_ts)
-            samples[-1][4] += int(bool(tick.exchange_ts and tick.exchange_ts % 1000))
+            samples[-1][4] += int(precise)
+            samples[-1][6] += int(precise and ahead > 0)
             if tick.exchange_ts and len(samples[-1][5]) < 256:
-                samples[-1][5].append(ahead)
+                samples[-1][5].append((ahead, precise))
         b[5] += int(not tick.exchange_ts)
-        precise = bool(tick.exchange_ts and tick.exchange_ts % 1000)
         b[6] += int(precise)
         if ahead > 0:
             b[7] += int(precise)
             b[2] += 1
             b[3] = max(b[3], ahead)
             b[4] += int(ahead > 1000)
+            # A burst can be diluted by later traffic before the next poll.
+            # Revoke qualification at the crossing, independent of dashboard reads.
+            if self.recovery and self.recovery.good and (
+                    ahead > 1000 or _window_burst(self.buckets, sec)
+                    or (samples and _window_burst(samples, sec))):
+                self.recovery.reset()
+                self.last_disagreement = dict(token=str(tick.token),
+                                              receipt=tick.received_at.isoformat(),
+                                              exchange_ms=tick.exchange_ts,
+                                              lead_ms=round(ahead, 3))
 
     def begin(self, directory):
         self.last_step = self.last_probe = None
@@ -107,6 +159,8 @@ class ClockHealth:
         self.daily = {}
         self.write_error = self.previous_block = None
         self.last_delivery = None
+        self.sync_observed = self.last_disagreement = None
+        self.anchor_names.clear()
         self.buckets.clear()
         self.streams.clear()
         self.checked = None
@@ -136,11 +190,19 @@ class ClockHealth:
 
     async def sample_once(self, local, delivery, reader):
         self.probe()
+        started = time.monotonic()
         try:
-            self.sample = dict(state="observed", **await asyncio.to_thread(reader))
+            sample = dict(state="observed", **await asyncio.to_thread(reader))
         except Exception as exc:
-            self.sample = dict(state="unavailable", warning=True, error=type(exc).__name__)
+            sample = dict(state="unavailable", warning=True, error=type(exc).__name__)
         self.checked = time.monotonic()
+        # A probe finishing after the previous attestation expired cannot
+        # silently carry the previous recovery streak across that gap.
+        previous_age = self._sync_age(self.checked)
+        if previous_age is not None and previous_age > MAX_SYNC_AGE:
+            self.recovery.reset()
+        self.sample = sample
+        self.sync_observed = started
         self.sample["checked_at"] = local.astimezone(timezone.utc).isoformat()
         state = delivery()
         snapshot = self.status(details=True, local=local)
@@ -181,28 +243,32 @@ class ClockHealth:
             await asyncio.sleep(30 - time.time() % 30)
 
     def status(self, *, details=False, local=None):
+        if self.recovery and self.last_probe:
+            self.probe(advance=False)
         now = time.monotonic()
+        age = self._sync_age(now)
+        expired = age is not None and age > MAX_SYNC_AGE
         recent = [b for b in self.buckets if int(now) - b[0] < 60]
         total = sum(b[1] for b in recent)
         count = sum(b[2] for b in recent)
         peak = max((b[3] for b in recent), default=0)
-        stale = self.checked is not None and now - self.checked > 90
+        stale = expired or (self.checked is not None and now - self.checked > 90)
         streams = {}
         for key, samples in self.streams.items():
             window = [s for s in samples if int(now) - s[0] < 60]
             n, future = sum(s[1] for s in window), sum(s[2] for s in window)
-            streams[key] = dict(ticks=n, future=future, missing=sum(s[3] for s in window),
-                                subsecond=sum(s[4] for s in window),
-                                warning=future >= 10 and future * 100 >= n)
+            subsecond = sum(s[4] for s in window)
+            sub_future = sum(s[6] for s in window)
+            streams[key] = dict(name=self.anchor_names[key], ticks=n, future=future,
+                                missing=sum(s[3] for s in window), subsecond=subsecond,
+                                subsecond_future=sub_future, whole_second_future=future-sub_future,
+                                warning=_burst(n, future))
             if details:
-                values = sorted(x for s in window for x in s[5])
-                if values:
-                    streams[key].update(sample_size=len(values),
-                                        median_lead_ms=round(values[len(values)//2], 3),
-                                        p95_lead_ms=round(values[int(.95*(len(values)-1))], 3),
-                                        max_lead_ms=round(values[-1], 3))
-        skew = peak > 1000 or (count >= 10 and count * 100 >= total) or any(
-            s["warning"] for s in streams.values())
+                values = [pair for s in window for pair in s[5]]
+                streams[key].update(_lead_stats(x for x, _ in values))
+                streams[key]["subsecond_lead"] = _lead_stats(x for x, precise in values if precise)
+                streams[key]["whole_second_lead"] = _lead_stats(x for x, precise in values if not precise)
+        skew = peak > 1000 or _burst(total, count) or any(s["warning"] for s in streams.values())
         step = self.last_step[1] if self.last_step and now - self.last_step[0] < 90 else None
         extra = {}
         if self.recovery:
@@ -214,6 +280,16 @@ class ClockHealth:
                                         healthy_checks=self.recovery.good),
                          daily=self.daily if self.daily.get("day") == str(local.date()) else {},
                          journal_error=self.write_error)
+        if age is not None:
+            extra["effective_sync_age_s"] = round(age, 3)
+        if expired:
+            extra.update(synced=False, warning=True)
+        extra["last_qualification_loss"] = self.last_disagreement
+        extra["clock_faults"] = [reason for reason, active in (
+            ("sync_expired", expired), ("host_unverified", not self.sample.get("synced")),
+            ("host_offset", abs(self.sample.get("offset_ms") or 0) >= 50),
+            ("wall_step", step is not None), ("exchange_ahead", skew),
+        ) if active]
         return {**self.sample, **extra, "stale": stale, "ticks_60s": total, "future_60s": count,
                 "streams_60s": streams, "wall_step_ms": step,
                 "degraded": bool(stale or skew or step or self.sample.get("warning")),

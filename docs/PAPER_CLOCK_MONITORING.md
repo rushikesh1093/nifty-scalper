@@ -43,3 +43,31 @@ The monitor logs transitions locally. A disabled or unwritable log directory
 raises a journal warning and subsequent samples retry. Missing records cannot
 be reconstructed from a later healthy reading. Preserve the files for review.
 No automatic deletion or system configuration changes are performed.
+
+## Checking a disagreement
+
+The clock monitor retains the original Windows sync age and phase offset.
+`effective_sync_age_s` includes elapsed monotonic time since the query began.
+Once this exceeds 600 seconds, the check expires even between probes. An
+entry health read also compares wall time with the last monotonic reference.
+Reading health cannot advance the qualifying streak.
+
+A future burst meeting the existing threshold resets any qualifying streak
+as it arrives. Later traffic may dilute the percentage before the next probe.
+`last_qualification_loss` records the last packet that caused such a reset in
+this process. It is historical context, not an active block. For the current
+decision read `entry_block`, `clock_faults` and `readiness` together.
+
+Keep the host assessment separate from the exchange comparison. The journal
+splits anchor lead statistics by whether the exchange timestamp falls on a
+whole second. An exact second can also occur on a high-resolution stream.
+Positive lead is an observation, never a trusted offset for shifting ticks.
+If exchange times still lead while fresh host samples look good, retain the
+raw timestamps and compare the same interval with an independent reference
+and source timestamp evidence before attributing the fault. Never re-admit
+a rejected packet when wall time catches up.
+
+During a supervised PAPER session, verify pre-open checks, fresh sync evidence,
+both spot and futures streams and the three qualifying probes. Inspect the
+first hour and any reconnect for recurring lead, time steps or sync expiry.
+Continue monitoring protective exits through an entry pause.
