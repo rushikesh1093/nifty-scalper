@@ -68,6 +68,7 @@ class RuntimeContext:
     # Paper workers bind a current health source. Offline simulations never
     # query the host feed or inherit its current health.
     entry_health: Optional[Callable[[], Awaitable[Optional[str]]]] = None
+    evidence_account: Optional[str] = None
 
 
 _ctx: ContextVar[Optional[RuntimeContext]] = ContextVar("runtime_context")

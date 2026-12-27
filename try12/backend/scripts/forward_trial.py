@@ -232,7 +232,7 @@ async def prepare(factory):
             market=Market(redis_cache),
             instruments=Instruments(),
             control=Control(factory),
-            entry_health=trial_entry_block,
+            entry_health=trial_entry_block, evidence_account="improved",
         ), datetime.fromisoformat(since)
 
 

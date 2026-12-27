@@ -7,6 +7,7 @@ Runs during the 20-22 day observation period.
 """
 import asyncio
 import logging
+import math
 from datetime import datetime, date, time as dtime, timedelta, timezone
 from typing import Optional
 
@@ -20,6 +21,44 @@ from app.core.config import settings
 from app.runtime.context import now_utc, trading_day
 from app.services.market_data import chain_snapshots as cs
 from app.services.trading import session_times
+from app.services.market_data import study_inputs as inputs
+from sqlalchemy.exc import MultipleResultsFound
+
+
+def fresh_price(tick, token, now):
+    return inputs.price(tick, token, now)[0]
+
+
+def study_iv(inst, tick, spot, expiry, now):
+    """Percent IV from the same contract and pricing model as the chain."""
+    if not spot or inst is None or inst.expiry != expiry or not fresh_price(tick, inst.token, now):
+        return None
+    close = datetime.combine(expiry, dtime(15, 30), tzinfo=session_times.IST)
+    try:
+        bid, ask = (float(tick.get(k) or 0) for k in ("best_bid", "best_ask"))
+        if not math.isfinite(bid + ask) or min(bid, ask) < 0 or 0 < ask < bid:
+            return None
+        rows = cs.chain_from_ticks([inst], {str(inst.token): tick}, spot, close, now)
+        if rows and math.isfinite(rows[0]["iv"]) and rows[0]["iv"] > 0:
+            return rows[0]["iv"]
+    except (ValueError, TypeError, OverflowError, ArithmeticError):
+        pass
+    return None
+
+
+def closing_metrics(feature, day, strike):
+    result = {}
+    close = datetime.combine(day, dtime(15, 30), tzinfo=session_times.IST)
+    if not feature or not close - timedelta(minutes=5) <= feature.snapshot_time <= close:
+        return result
+    if feature.vix_snapshot and 0 < feature.vix_snapshot < math.inf:
+        result["india_vix"] = feature.vix_snapshot
+    if feature.atm_strike == strike and getattr(feature, "pcr_oi", None) is not None:
+        result["pcr_oi"] = feature.pcr_oi
+    legs = feature.atm_ce_iv, feature.atm_pe_iv
+    if feature.atm_strike == strike and all(x and 0 < x < math.inf for x in legs):
+        result["atm_iv"] = sum(legs) / 2
+    return result
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +71,7 @@ VIX_TOKEN              = settings.VIX_TOKEN  # India VIX token (centralised in c
 class StudyCollector:
 
     def __init__(self, chain_source=None):
+        self.iv_status = {}
         self._running            = False
         # Option-chain source: async (name, expiry_str, strike_str) -> raw chain.
         # None = built from the live feed's ticks (chain_snapshots.chain_from_ticks).
@@ -42,8 +82,7 @@ class StudyCollector:
         self._eod_task:         Optional[asyncio.Task] = None
         self._chain_task:       Optional[asyncio.Task] = None
         # Track prev OI for change calculation
-        self._prev_ce_oi:  dict[str, int] = {}   # underlying → oi
-        self._prev_pe_oi:  dict[str, int] = {}
+        self._previous_oi = {}  # (underlying, side) -> (session, contract, OI)
 
     async def start(self):
         self._running = True
@@ -112,155 +151,152 @@ class StudyCollector:
                 logger.error("Snapshot error: %s", e, exc_info=True)
                 await asyncio.sleep(30)
 
+    async def _atm_contracts(self, underlying, strike):
+        from sqlalchemy import select
+        from app.db.models.instrument import Instrument, InstrumentType, OptionType
+        from app.services.broker.instrument_sync import get_active_expiries
+
+        async with AsyncSessionLocal() as db:
+            expiries = await get_active_expiries(db, underlying, as_of=trading_day())
+            if not expiries:
+                return None, {}
+            expiry = expiries[0]
+            contracts = {}
+            for side in (OptionType.CE, OptionType.PE):
+                result = await db.execute(select(Instrument).where(
+                    Instrument.name == underlying, Instrument.instrument_type == InstrumentType.OPTIDX,
+                    Instrument.option_type == side, Instrument.expiry == expiry,
+                    Instrument.strike == strike, Instrument.exchange == "NFO",
+                    Instrument.is_active == True,
+                ))
+                try:
+                    contracts[side.value] = result.scalar_one_or_none()
+                except MultipleResultsFound:
+                    # No arbitrary LIMIT 1 in the presence of conflicting identities.
+                    continue
+            return expiry, contracts
+
     async def _take_snapshot(self, underlying: str):
         try:
-            # Spot LTP
-            spot_token = settings.NIFTY_TOKEN if underlying == "NIFTY" else settings.BANKNIFTY_TOKEN
-            spot_tick  = await redis_cache.get_tick(spot_token)
-            if not spot_tick:
-                return
-            spot_ltp = float(spot_tick.get("ltp", 0))
-            if not spot_ltp:
-                return
+            spot_token = {"NIFTY": settings.NIFTY_TOKEN, "BANKNIFTY": settings.BANKNIFTY_TOKEN}[underlying]
+            spot_tick = await redis_cache.get_tick(spot_token)
+            spot, reason = inputs.price(spot_tick, spot_token, datetime.now(timezone.utc),
+                                        exchange="NSE", name=underlying)
+            errors = {}
+            candles, contracts, ticks = [], {}, {}
+            expiry = strike = None
+            if spot is not None:
+                step = 50 if underlying == "NIFTY" else 100
+                strike = round(spot / step) * step
+                candles = await redis_cache.get_candles(spot_token, "ONE_MINUTE", 200)
+                expiry, contracts = await self._atm_contracts(underlying, strike)
+                for side, inst in contracts.items():
+                    if inst is not None:
+                        ticks[side] = await redis_cache.get_tick(inst.token)
 
-            # Get 1m candles for indicator calculation
-            candles = await redis_cache.get_candles(spot_token, "ONE_MINUTE", 200)
-            indicators = compute_all(candles) if len(candles) > 25 else {}
-
-            # ATM strike
-            step = 50 if underlying == "NIFTY" else 100
-            atm_strike = round(spot_ltp / step) * step
-
-            # ATM CE / PE LTP from Redis
-            atm_ce_tick = None; atm_pe_tick = None
-            from sqlalchemy import select
-            from app.db.models.instrument import Instrument, InstrumentType, OptionType
-
-            async with AsyncSessionLocal() as db:
-                # Nearest expiry
-                from app.services.broker.instrument_sync import get_active_expiries
-                expiries = await get_active_expiries(db, underlying, as_of=trading_day())
-                if not expiries:
-                    return
-                expiry = expiries[0]
-
-                # ATM CE token
-                ce_res = await db.execute(
-                    select(Instrument).where(
-                        Instrument.name == underlying,
-                        Instrument.instrument_type == InstrumentType.OPTIDX,
-                        Instrument.option_type == OptionType.CE,
-                        Instrument.expiry == expiry,
-                        Instrument.strike == atm_strike,
-                        Instrument.is_active == True,
-                    ).limit(1)
-                )
-                ce_inst = ce_res.scalar_one_or_none()
-
-                pe_res = await db.execute(
-                    select(Instrument).where(
-                        Instrument.name == underlying,
-                        Instrument.instrument_type == InstrumentType.OPTIDX,
-                        Instrument.option_type == OptionType.PE,
-                        Instrument.expiry == expiry,
-                        Instrument.strike == atm_strike,
-                        Instrument.is_active == True,
-                    ).limit(1)
-                )
-                pe_inst = pe_res.scalar_one_or_none()
-
-            if ce_inst:
-                atm_ce_tick = await redis_cache.get_tick(ce_inst.token) or {}
-            if pe_inst:
-                atm_pe_tick = await redis_cache.get_tick(pe_inst.token) or {}
-
-            ce_ltp = float((atm_ce_tick or {}).get("ltp", 0))
-            pe_ltp = float((atm_pe_tick or {}).get("ltp", 0))
-            ce_iv  = float((atm_ce_tick or {}).get("iv", 0))
-            pe_iv  = float((atm_pe_tick or {}).get("iv", 0))
-            ce_oi  = int((atm_ce_tick or {}).get("oi", 0))
-            pe_oi  = int((atm_pe_tick or {}).get("oi", 0))
-            ce_bid = float((atm_ce_tick or {}).get("best_bid", 0))
-            ce_ask = float((atm_ce_tick or {}).get("best_ask", 0))
-            pe_bid = float((atm_pe_tick or {}).get("best_bid", 0))
-            pe_ask = float((atm_pe_tick or {}).get("best_ask", 0))
-
-            # OI change since last snapshot
-            ce_oi_chg = ce_oi - self._prev_ce_oi.get(underlying, ce_oi)
-            pe_oi_chg = pe_oi - self._prev_pe_oi.get(underlying, pe_oi)
-            self._prev_ce_oi[underlying] = ce_oi
-            self._prev_pe_oi[underlying] = pe_oi
-
-            vwap_v = indicators.get("vwap")
-            spot_vs_vwap = round((spot_ltp - vwap_v) / vwap_v * 100, 3) if vwap_v else None
-
-            # 5m and 15m return
-            spot_5m = spot_15m = None
-            if len(candles) >= 5:
-                p5  = float(candles[-5].get("close", spot_ltp))
-                spot_5m = round((spot_ltp - p5) / p5 * 100, 3)
-            if len(candles) >= 15:
-                p15 = float(candles[-15].get("close", spot_ltp))
-                spot_15m = round((spot_ltp - p15) / p15 * 100, 3)
-
-            # PCR
-            total_ce = ce_oi; total_pe = pe_oi   # ATM only (full chain better)
-            pcr = round(total_pe / total_ce, 3) if total_ce > 0 else None
-
-            # VIX
             vix_tick = await redis_cache.get_tick(VIX_TOKEN)
-            vix_ltp  = float(vix_tick.get("ltp", 0)) if vix_tick else None
+            # Validate every quote against the same instant, after the last await.
+            observed = datetime.now(timezone.utc)
+            if spot is not None:
+                spot, reason = inputs.price(spot_tick, spot_token, observed,
+                                            exchange="NSE", name=underlying)
+            vix, vix_error = inputs.price(vix_tick, VIX_TOKEN, observed, exchange="NSE")
+            if vix_error:
+                errors["vix"] = vix_error
+            if reason:
+                errors["spot"] = reason
+                strike = expiry = None
+            elif not expiry:
+                errors["atm"] = "missing_expiry"
 
-            # ORB levels
-            orb_h = indicators.get("orb_high"); orb_l = indicators.get("orb_low")
-            orb_broken = indicators.get("orb_broken", "NONE")
+            feature = IntradayMarketFeature(snapshot_time=observed, underlying=underlying,
+                                            spot_ltp=spot, atm_strike=strike, vix_snapshot=vix)
+            if spot is not None:
+                self._spot_features(feature, candles, spot_token, observed, errors)
 
-            feature = IntradayMarketFeature(
-                snapshot_time    = datetime.now(timezone.utc),  # timezone-aware UTC
-                underlying       = underlying,
-                spot_ltp         = spot_ltp,
-                spot_change_pct  = None,
-                vwap             = vwap_v,
-                spot_vs_vwap_pct = spot_vs_vwap,
-                atm_strike       = atm_strike,
-                atm_ce_ltp       = ce_ltp,
-                atm_pe_ltp       = pe_ltp,
-                atm_ce_iv        = ce_iv or None,
-                atm_pe_iv        = pe_iv or None,
-                atm_straddle_val = round(ce_ltp + pe_ltp, 2) if ce_ltp and pe_ltp else None,
-                atm_ce_spread    = round(ce_ask - ce_bid, 2) if ce_ask and ce_bid else None,
-                atm_pe_spread    = round(pe_ask - pe_bid, 2) if pe_ask and pe_bid else None,
-                atm_ce_volume    = int((atm_ce_tick or {}).get("volume", 0)) or None,
-                atm_pe_volume    = int((atm_pe_tick or {}).get("volume", 0)) or None,
-                ce_oi_change     = ce_oi_chg,
-                pe_oi_change     = pe_oi_chg,
-                pcr_oi           = pcr,
-                spot_5m_return   = spot_5m,
-                spot_15m_return  = spot_15m,
-                vix_snapshot     = vix_ltp,
-                ema9             = indicators.get("ema9"),
-                ema21            = indicators.get("ema21"),
-                rsi14            = indicators.get("rsi"),
-                supertrend       = indicators.get("supertrend"),
-                supertrend_dir   = "UP" if indicators.get("supertrend_dir", 0) == 1 else "DOWN",
-                bb_upper         = indicators.get("bb_upper"),
-                bb_lower         = indicators.get("bb_lower"),
-                bb_mid           = indicators.get("bb_mid"),
-                orb_high         = orb_h,
-                orb_low          = orb_l,
-                orb_broken       = orb_broken,
-            )
+            oi, baselines = {}, {}
+            if expiry:
+                for side in ("CE", "PE"):
+                    if side not in contracts:
+                        errors[side.lower()] = "ambiguous_contract"
+                        continue
+                    inst, tick = contracts[side], ticks.get(side)
+                    ltp, interest, volume, spread = inputs.leg_values(
+                        inst, tick, underlying, side, strike, expiry, observed, errors)
+                    if ltp is None:
+                        continue
+                    leg = side.lower()
+                    # Invalid optional counts must not suppress an independent valid IV.
+                    iv = study_iv(inst, dict(tick, volume=volume, oi=interest), spot, expiry, observed)
+                    if iv is None:
+                        errors[leg + "_iv"] = "invalid_book_or_no_implied_volatility"
+                    setattr(feature, f"atm_{leg}_ltp", ltp)
+                    setattr(feature, f"atm_{leg}_iv", iv)
+                    setattr(feature, f"atm_{leg}_spread", spread)
+                    setattr(feature, f"atm_{leg}_volume", volume or None)
+                    if interest is not None:
+                        oi[side] = interest
+                        identity = (observed.astimezone(session_times.IST).date(), expiry, strike, str(inst.token))
+                        previous = self._previous_oi.get((underlying, side))
+                        delta = interest - previous[1] if previous and previous[0] == identity else 0
+                        setattr(feature, f"{leg}_oi_change", delta)
+                        baselines[side] = (identity, interest)
+                if feature.atm_ce_ltp is not None and feature.atm_pe_ltp is not None:
+                    feature.atm_straddle_val = round(feature.atm_ce_ltp + feature.atm_pe_ltp, 2)
+                else:
+                    errors["straddle"] = "missing_valid_leg"
+                if oi.get("CE") and "PE" in oi:
+                    feature.pcr_oi = round(oi["PE"] / oi["CE"], 3)
+                else:
+                    errors["pcr"] = "missing_oi_or_zero_denominator"
 
+            quality = dict(expiry=str(expiry) if expiry else None, unavailable=errors,
+                           max_age_s=inputs.MAX_AGE_S)
+            feature.chain_snapshot = {"study_quality": quality}
             async with AsyncSessionLocal() as db:
                 db.add(feature)
                 await db.commit()
 
-            logger.debug("Snapshot saved: %s spot=%.1f vwap=%.1f", underlying, spot_ltp, vwap_v or 0)
-
+            # Never bridge a missing observation, strike roll or expiry change.
+            for side in ("CE", "PE"):
+                self._previous_oi[underlying, side] = baselines.get(side)
+            complete = feature.atm_ce_iv is not None and feature.atm_pe_iv is not None
+            self.iv_status[underlying] = dict(
+                at=observed.isoformat(), strike=strike, **quality,
+                state="invalid_spot" if reason else "complete" if complete else "missing_iv",
+                ce_available=feature.atm_ce_iv is not None, pe_available=feature.atm_pe_iv is not None,
+                vix_available=vix is not None)
         except Exception as e:
+            for side in ("CE", "PE"):
+                self._previous_oi.pop((underlying, side), None)
+            self.iv_status[underlying] = dict(at=datetime.now(timezone.utc).isoformat(),
+                                              state="error", error=type(e).__name__)
             logger.error("Snapshot error for %s: %s", underlying, e, exc_info=True)
 
-    # ── Option chain REST fetch loop ──────────────────────────────────────────
+    @staticmethod
+    def _spot_features(feature, candles, token, now, errors):
+        for minutes in (5, 15):
+            window = candles[-minutes:]
+            error = inputs.candle_error(window, token, now, same_day=True)
+            if error or len(window) < minutes:
+                errors[f"return_{minutes}m"] = error or "insufficient_session_history"
+                continue
+            ref = float(window[0]["close"])
+            setattr(feature, f"spot_{minutes}m_return", round((feature.spot_ltp - ref) / ref * 100, 3))
+        error = inputs.candle_error(candles, token, now)
+        if error or len(candles) <= 25:
+            errors["indicators"] = error or "insufficient_history"
+            return
+        ind = compute_all([{k: float(c.get(k, 0)) for k in ("open", "high", "low", "close", "volume")}
+                           for c in candles])
+        for key in ("vwap", "ema9", "ema21", "supertrend", "bb_upper", "bb_lower", "bb_mid",
+                    "orb_high", "orb_low", "orb_broken"):
+            setattr(feature, key, ind.get(key))
+        feature.rsi14 = ind.get("rsi")
+        if ind.get("supertrend_dir") is not None:
+            feature.supertrend_dir = "UP" if ind["supertrend_dir"] == 1 else "DOWN"
+        if feature.vwap:
+            feature.spot_vs_vwap_pct = round((feature.spot_ltp - feature.vwap) / feature.vwap * 100, 3)
 
     async def _option_chain_loop(self):
         """
@@ -561,6 +597,8 @@ class StudyCollector:
                     .where(
                         IntradayMarketFeature.underlying == underlying,
                         IntradayMarketFeature.snapshot_time >= today_ist_start,
+                        IntradayMarketFeature.snapshot_time <= min(
+                            today_ist_start + timedelta(hours=15, minutes=30), now_utc()),
                     )
                     .order_by(desc(IntradayMarketFeature.snapshot_time))
                     .limit(1)
@@ -598,10 +636,10 @@ class StudyCollector:
                     atm_strike=round(day_close / (50 if underlying=="NIFTY" else 100)) * (50 if underlying=="NIFTY" else 100),
                     nearest_expiry=nearest_expiry,
                     days_to_expiry=dte,
-                    pcr_oi=last_feat.pcr_oi if last_feat else None,
                     trend="BULLISH" if day_close > vwap_close else "BEARISH" if vwap_close else "SIDEWAYS",
                 )
 
+                vals.update(closing_metrics(last_feat, today, vals["atm_strike"]))
                 if existing:
                     for k, v in vals.items():
                         setattr(existing, k, v)
@@ -619,9 +657,12 @@ class StudyCollector:
         """Fetch India VIX from Redis (already subscribed in feed)."""
         try:
             vix_tick = await redis_cache.get_tick(VIX_TOKEN)
-            if not vix_tick:
+            now = datetime.now(timezone.utc)
+            close, error = inputs.price(vix_tick, VIX_TOKEN, now, exchange="NSE")
+            if error:
+                logger.info("Study daily VIX unavailable (%s)", error)
                 return
-            today = date.today()
+            today = now.astimezone(session_times.IST).date()
             async with AsyncSessionLocal() as db:
                 from sqlalchemy import select
                 exists_r = await db.execute(
@@ -631,7 +672,7 @@ class StudyCollector:
                     return
                 vix = VIXData(
                     date=today,
-                    close=float(vix_tick.get("ltp", 0)) or None,
+                    close=close,
                     open=float(vix_tick.get("open", 0)) or None,
                     high=float(vix_tick.get("high", 0)) or None,
                     low=float(vix_tick.get("low",  0)) or None,
