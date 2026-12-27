@@ -451,6 +451,14 @@ class MarketFeed:
             recycle = self.guard.should_recycle()
             history_budget.paused = self.guard.stale or (
                 self.guard.started is not None and bool(self.guard.expected.keys() - self.guard.good.keys()))
+            if not recycle:
+                renewal = self.guard.renewal()
+                if renewal:
+                    exchange, token = renewal
+                    try:
+                        await asyncio.wait_for(self._send_change(exchange, [token], True), 1)
+                    except Exception as exc:
+                        logger.warning("Anchor renewal failed for %s (%s)", token, type(exc).__name__)
             if recycle:
                 from app.core.alerts import alert, WARNING
                 reason = self.guard.last_reason

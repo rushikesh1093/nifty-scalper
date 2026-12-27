@@ -17,7 +17,8 @@ def candle_rejected(received, exchange_ms, price, volume, previous, watermark, b
 
 class MinuteQuality:
     """One token/minute. Only immutable fields so staged writer copies are safe."""
-    def __init__(self, bucket, received, previous):
+    def __init__(self, bucket, received, previous, exchange=None):
+        self.first_ms = self.last_ms = exchange or None
         self.bucket = bucket
         self.first = self.last = received
         self.count = 1
@@ -45,7 +46,8 @@ class MinuteQuality:
         if seconds > self.longest:
             self.longest = seconds
 
-    def add(self, received):
+    def add(self, received, exchange=None):
+        self.last_ms = exchange or None
         self._observe(self.last, received)
         self.last = received
         self.count += 1
@@ -56,6 +58,8 @@ class MinuteQuality:
             return t.astimezone(IST).isoformat()
         result = dict(incomplete=bool(self.gaps), accepted_ticks=self.count,
                       first=stamp(self.first), last=stamp(self.last),
+                      first_exchange_ms=self.first_ms, last_exchange_ms=self.last_ms,
+                      closed_on_receipt=following.isoformat() if following else None,
                       max_gap_s=self.longest, gap_count=self.gaps)
         if self.span:
             left, right = self.span
@@ -78,9 +82,9 @@ class MinuteScan:
         if self.current is None or bucket != self.current.bucket:
             if self.current:
                 self.minutes[self.current.bucket] = self.current.finish(receipt)
-            self.current = MinuteQuality(bucket, receipt, self.previous)
+            self.current = MinuteQuality(bucket, receipt, self.previous, exchange)
         else:
-            self.current.add(receipt)
+            self.current.add(receipt, exchange)
         self.previous, self.watermark = receipt, exchange or self.watermark
 
     def finish(self):

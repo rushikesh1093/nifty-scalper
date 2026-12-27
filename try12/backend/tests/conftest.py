@@ -197,6 +197,18 @@ def fake_redis(monkeypatch):
     return fake
 
 
+def pytest_sessionstart(session):
+    config = session.config
+    plugin = config.pluginmanager
+    if not any(plugin.hasplugin(name) for name in ("timeout", "pytest_timeout")):
+        raise pytest.UsageError("pytest-timeout is required. Load it with -p pytest_timeout.")
+    if not any(plugin.hasplugin(name) for name in ("asyncio", "pytest_asyncio.plugin")):
+        raise pytest.UsageError("pytest-asyncio is required. Load it with -p pytest_asyncio.plugin.")
+    timeout = config.getoption("timeout")
+    if float(config.getini("timeout") if timeout is None else timeout) <= 0:
+        raise pytest.UsageError("A positive test timeout is required.")
+
+
 def pytest_report_header(config):
     """Windows' 260-character path limit breaks the migration/config tests in a
     deep checkout (they fail with FileNotFoundError). Say so up front."""

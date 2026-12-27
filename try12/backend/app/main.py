@@ -55,6 +55,8 @@ async def lifespan(app: FastAPI):
         cfg_row = await mode_manager.ensure_config(session_factory=AsyncSessionLocal)  # creates the row if absent
         await mode_manager.reconcile_used_capital(session_factory=AsyncSessionLocal)
         live = live_context(cfg_row, AsyncSessionLocal)   # builds RunConfig incl. mode
+        from dataclasses import replace
+        live = replace(live, evidence_account="original")
         bind(live)                                     # for tasks created below IN THIS TASK (loops, feed)
         await run_startup_checks(require_config_row=True)   # raises on violation
         app.state.runtime_context = live               # for request tasks, which do NOT inherit the
@@ -237,6 +239,15 @@ async def paper_entry_health():
                         headers={"Cache-Control": "no-store"})
 
 
+@app.get("/health/charts")
+async def chart_health(offset: int = 0, limit: int = 24):
+    from datetime import datetime
+    from app.services.market_data.market_manager import market_manager, IST
+    from app.services.market_data.chart_integrity import inspect_page
+    return await inspect_page(market_manager, redis_cache, max(0, offset),
+                              max(1, min(limit, 24)), datetime.now(IST))
+
+
 @app.get("/health")
 async def health():
     from app.services.market_data.tick_writer import tick_writer
@@ -276,6 +287,7 @@ async def health():
                     if redis_ok and store is not None else "unavailable")
     budget = history_budget.status()
     budget["state"] = budget_state
+    from app.services.market_data.study_collector import study_collector
     charts = dict(market_manager.chart_seed)
     history_bad = (history_errors or history_pending or budget_state != "ok"
                    or budget["paused"] or charts.get("failed") or charts.get("error"))
@@ -309,6 +321,8 @@ async def health():
         "entry_block": block,
         "history_status": "degraded" if history_bad else "loading" if charts.get("pending") else "ok",
         "chart_seed": charts,
+        "chart_integrity_url": "/health/charts?offset=0&limit=24",
+        "study_iv_last_attempt": dict(study_collector.iv_status),
         "history_budget": budget,
         "redis":           "ok" if redis_ok else "down",
         "feed_connected":  feed_up,

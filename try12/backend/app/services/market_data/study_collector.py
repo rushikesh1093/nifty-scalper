@@ -20,6 +20,50 @@ from app.core.config import settings
 from app.runtime.context import now_utc, trading_day
 from app.services.market_data import chain_snapshots as cs
 from app.services.trading import session_times
+from app.services.trading.fills import tick_age_seconds
+import math
+
+
+def fresh_price(tick, token, now):
+    try:
+        age = tick_age_seconds(tick, now)
+        price = float(tick["ltp"])
+        if (str(tick.get("token", token)) == str(token) and age is not None
+                and age <= 120 and math.isfinite(price) and price > 0):
+            return price
+    except (AttributeError, ValueError, TypeError, KeyError, OverflowError):
+        pass
+    return None
+
+
+def study_iv(inst, tick, spot, expiry, now):
+    """Percent IV from the same contract and pricing model as the chain."""
+    if not spot or inst is None or inst.expiry != expiry or not fresh_price(tick, inst.token, now):
+        return None
+    close = datetime.combine(expiry, dtime(15, 30), tzinfo=session_times.IST)
+    try:
+        bid, ask = (float(tick.get(k) or 0) for k in ("best_bid", "best_ask"))
+        if not math.isfinite(bid + ask) or min(bid, ask) < 0 or 0 < ask < bid:
+            return None
+        rows = cs.chain_from_ticks([inst], {str(inst.token): tick}, spot, close, now)
+        if rows and math.isfinite(rows[0]["iv"]) and rows[0]["iv"] > 0:
+            return rows[0]["iv"]
+    except (ValueError, TypeError, OverflowError, ArithmeticError):
+        pass
+    return None
+
+
+def closing_metrics(feature, day, strike):
+    result = {}
+    close = datetime.combine(day, dtime(15, 30), tzinfo=session_times.IST)
+    if not feature or not close - timedelta(minutes=5) <= feature.snapshot_time <= close:
+        return result
+    if feature.vix_snapshot and 0 < feature.vix_snapshot < math.inf:
+        result["india_vix"] = feature.vix_snapshot
+    legs = feature.atm_ce_iv, feature.atm_pe_iv
+    if feature.atm_strike == strike and all(x and 0 < x < math.inf for x in legs):
+        result["atm_iv"] = sum(legs) / 2
+    return result
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +76,7 @@ VIX_TOKEN              = settings.VIX_TOKEN  # India VIX token (centralised in c
 class StudyCollector:
 
     def __init__(self, chain_source=None):
+        self.iv_status = {}
         self._running            = False
         # Option-chain source: async (name, expiry_str, strike_str) -> raw chain.
         # None = built from the live feed's ticks (chain_snapshots.chain_from_ticks).
@@ -114,6 +159,8 @@ class StudyCollector:
 
     async def _take_snapshot(self, underlying: str):
         try:
+            self.iv_status[underlying] = dict(at=datetime.now(timezone.utc).isoformat(),
+                                              state="missing_spot")
             # Spot LTP
             spot_token = settings.NIFTY_TOKEN if underlying == "NIFTY" else settings.BANKNIFTY_TOKEN
             spot_tick  = await redis_cache.get_tick(spot_token)
@@ -141,6 +188,7 @@ class StudyCollector:
                 from app.services.broker.instrument_sync import get_active_expiries
                 expiries = await get_active_expiries(db, underlying, as_of=trading_day())
                 if not expiries:
+                    self.iv_status[underlying]["state"] = "missing_expiry"
                     return
                 expiry = expiries[0]
 
@@ -174,16 +222,15 @@ class StudyCollector:
             if pe_inst:
                 atm_pe_tick = await redis_cache.get_tick(pe_inst.token) or {}
 
-            ce_ltp = float((atm_ce_tick or {}).get("ltp", 0))
-            pe_ltp = float((atm_pe_tick or {}).get("ltp", 0))
-            ce_iv  = float((atm_ce_tick or {}).get("iv", 0))
-            pe_iv  = float((atm_pe_tick or {}).get("iv", 0))
-            ce_oi  = int((atm_ce_tick or {}).get("oi", 0))
-            pe_oi  = int((atm_pe_tick or {}).get("oi", 0))
-            ce_bid = float((atm_ce_tick or {}).get("best_bid", 0))
-            ce_ask = float((atm_ce_tick or {}).get("best_ask", 0))
-            pe_bid = float((atm_pe_tick or {}).get("best_bid", 0))
-            pe_ask = float((atm_pe_tick or {}).get("best_ask", 0))
+            ce_ltp = float((atm_ce_tick or {}).get("ltp") or 0)
+            pe_ltp = float((atm_pe_tick or {}).get("ltp") or 0)
+
+            ce_oi  = int((atm_ce_tick or {}).get("oi") or 0)
+            pe_oi  = int((atm_pe_tick or {}).get("oi") or 0)
+            ce_bid = float((atm_ce_tick or {}).get("best_bid") or 0)
+            ce_ask = float((atm_ce_tick or {}).get("best_ask") or 0)
+            pe_bid = float((atm_pe_tick or {}).get("best_bid") or 0)
+            pe_ask = float((atm_pe_tick or {}).get("best_ask") or 0)
 
             # OI change since last snapshot
             ce_oi_chg = ce_oi - self._prev_ce_oi.get(underlying, ce_oi)
@@ -209,14 +256,18 @@ class StudyCollector:
 
             # VIX
             vix_tick = await redis_cache.get_tick(VIX_TOKEN)
-            vix_ltp  = float(vix_tick.get("ltp", 0)) if vix_tick else None
+            observed = datetime.now(timezone.utc)
+            vix_ltp = fresh_price(vix_tick, VIX_TOKEN, observed)
+            spot = fresh_price(spot_tick, spot_token, observed)
+            ce_iv = study_iv(ce_inst, atm_ce_tick, spot, expiry, observed)
+            pe_iv = study_iv(pe_inst, atm_pe_tick, spot, expiry, observed)
 
             # ORB levels
             orb_h = indicators.get("orb_high"); orb_l = indicators.get("orb_low")
             orb_broken = indicators.get("orb_broken", "NONE")
 
             feature = IntradayMarketFeature(
-                snapshot_time    = datetime.now(timezone.utc),  # timezone-aware UTC
+                snapshot_time    = observed,  # timezone-aware UTC
                 underlying       = underlying,
                 spot_ltp         = spot_ltp,
                 spot_change_pct  = None,
@@ -230,8 +281,8 @@ class StudyCollector:
                 atm_straddle_val = round(ce_ltp + pe_ltp, 2) if ce_ltp and pe_ltp else None,
                 atm_ce_spread    = round(ce_ask - ce_bid, 2) if ce_ask and ce_bid else None,
                 atm_pe_spread    = round(pe_ask - pe_bid, 2) if pe_ask and pe_bid else None,
-                atm_ce_volume    = int((atm_ce_tick or {}).get("volume", 0)) or None,
-                atm_pe_volume    = int((atm_pe_tick or {}).get("volume", 0)) or None,
+                atm_ce_volume    = int((atm_ce_tick or {}).get("volume") or 0) or None,
+                atm_pe_volume    = int((atm_pe_tick or {}).get("volume") or 0) or None,
                 ce_oi_change     = ce_oi_chg,
                 pe_oi_change     = pe_oi_chg,
                 pcr_oi           = pcr,
@@ -255,9 +306,16 @@ class StudyCollector:
                 db.add(feature)
                 await db.commit()
 
+            self.iv_status[underlying] = dict(
+                at=observed.isoformat(), expiry=str(expiry), strike=atm_strike,
+                state="invalid_spot" if not spot else "complete" if ce_iv and pe_iv else "missing_iv",
+                ce_available=ce_iv is not None, pe_available=pe_iv is not None,
+                vix_available=vix_ltp is not None)
             logger.debug("Snapshot saved: %s spot=%.1f vwap=%.1f", underlying, spot_ltp, vwap_v or 0)
 
         except Exception as e:
+            self.iv_status[underlying] = dict(at=datetime.now(timezone.utc).isoformat(),
+                                              state="error", error=type(e).__name__)
             logger.error("Snapshot error for %s: %s", underlying, e, exc_info=True)
 
     # ── Option chain REST fetch loop ──────────────────────────────────────────
@@ -561,6 +619,8 @@ class StudyCollector:
                     .where(
                         IntradayMarketFeature.underlying == underlying,
                         IntradayMarketFeature.snapshot_time >= today_ist_start,
+                        IntradayMarketFeature.snapshot_time <= min(
+                            today_ist_start + timedelta(hours=15, minutes=30), now_utc()),
                     )
                     .order_by(desc(IntradayMarketFeature.snapshot_time))
                     .limit(1)
@@ -602,6 +662,7 @@ class StudyCollector:
                     trend="BULLISH" if day_close > vwap_close else "BEARISH" if vwap_close else "SIDEWAYS",
                 )
 
+                vals.update(closing_metrics(last_feat, today, vals["atm_strike"]))
                 if existing:
                     for k, v in vals.items():
                         setattr(existing, k, v)

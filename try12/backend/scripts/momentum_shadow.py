@@ -295,6 +295,7 @@ async def lifespan(app):
     engine = create_async_engine(url, connect_args={"timeout": 15})
     factory = async_sessionmaker(engine, expire_on_commit=False)
     rc, since = await trial.prepare(factory)
+    rc = replace(rc, evidence_account="shadow")
     await trial.redis_cache.connect()
     with trial.using(rc):
         pe.option_selector = ShadowSelector()

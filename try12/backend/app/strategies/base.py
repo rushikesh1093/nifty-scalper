@@ -152,11 +152,14 @@ class SignalBus:
         signal (no option, capital exhausted, etc.) does not waste the 90s
         same-direction cooldown for subsequent valid signals.
         """
+        from app.services.trading import decision_evidence
+        decision_evidence.emitted(signal)
         no_trade.note_signal_emitted()      # cycle_stats.signals_emitted
 
         # ── Signal aggregator gate (a recorded decision, design §12) ──────────
         ok, code, reason = signal_aggregator.should_act(signal)
         if not ok:
+            decision_evidence.refused(reason)
             logger.debug(
                 "[SignalBus] AGGREGATOR blocked %s %s %s: %s",
                 signal.strategy_name, signal.underlying, signal.direction, reason

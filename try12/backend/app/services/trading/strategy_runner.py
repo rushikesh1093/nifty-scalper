@@ -814,7 +814,10 @@ class StrategyRunner:
                     strat.futures_candles = await self._futures_candles(underlying)
                 token = entry_clock.source_minute.set(minute)
                 try:
-                    await strat.on_candle(candles, indicators)
+                    from app.services.trading import decision_evidence
+                    async with decision_evidence.scope(strat, minute, candles, history,
+                                                       indicators, regime_ind, regime_state):
+                        await strat.on_candle(candles, indicators)
                 finally:
                     entry_clock.source_minute.reset(token)
             except Exception as e:

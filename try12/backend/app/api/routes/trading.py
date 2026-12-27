@@ -1142,6 +1142,17 @@ async def select_option(body: OptionSelectorRequest, db: AsyncSession = Depends(
 
 # ── Market Study ──────────────────────────────────────────────────────────────
 
+@router.get("/market-study/session")
+async def review_session(underlying: str = Query(pattern="^(NIFTY|BANKNIFTY)$"),
+                         session_date: date = Query(alias="date"),
+                         db: AsyncSession = Depends(get_db)):
+    from app.research.study_session import study_session
+    now = datetime.now(IST)
+    if session_date > now.date():
+        raise HTTPException(422, "Choose a date through today in India")
+    token = settings.NIFTY_TOKEN if underlying == "NIFTY" else settings.BANKNIFTY_TOKEN
+    return await study_session(db, session_date, underlying, token, now)
+
 @router.get("/market-study/intraday")
 async def get_intraday_features(
     underlying: str = "NIFTY",

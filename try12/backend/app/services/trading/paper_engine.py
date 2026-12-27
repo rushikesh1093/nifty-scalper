@@ -259,6 +259,8 @@ class PaperEngine:
             return False
         fraction, regime_multiplier = gate.fraction, gate.regime_multiplier
         p = params()
+        from app.services.trading import decision_evidence
+        decision_evidence.note(params=p, regime_at_gate=regime_state)
 
         # ── Select the best option (no capital is touched) ────────────────────
         try:
@@ -285,6 +287,9 @@ class PaperEngine:
             return False
 
         selected = result.candidate
+        if selected is not None:
+            decision_evidence.note(selected_token=getattr(selected, "token", None),
+                                   selected_quote=getattr(selected, "source_tick", None))
         if selected is None:
             await self._reject(
                 signal, Stage.SELECTION, no_trade.ReasonCode.NO_OPTION_AVAILABLE,
@@ -331,6 +336,9 @@ class PaperEngine:
             await self._reject(signal, sized.stage, sized.code, sized.reason,
                                context=sized.context, selection=result)
             return False
+        decision_evidence.note(selected_token=selected.token, selected_symbol=selected.symbol,
+                               selected_quote=getattr(selected, "source_tick", None),
+                               spot_at_sizing=spot_entry)
         lot_size = selected.lot_size
         sizing = sized.sizing
         actual_entry = sizing.expected_entry_fill
@@ -452,6 +460,7 @@ class PaperEngine:
                     "entry_quote": fills.quote_record(final, age, qty, "ask"),
                     "checked_at": now.isoformat(),
                 }
+                decision_evidence.note(selected_token=selected.token, **evidence)
                 if minute is not None:
                     evidence["source_minute"] = minute.isoformat()
                     if not entry_clock.current(minute, now_ist()):
@@ -462,6 +471,7 @@ class PaperEngine:
                 pos.entry_price = float(final["ltp"])
                 pos.entry_slippage = round(actual_entry - pos.entry_price, 2)
                 pos.sizing_detail = {**(pos.sizing_detail or {}), **evidence}
+            decision_evidence.note(final_check_at=decision_evidence.stamp())
             sig_id = await self._save_signal(
                 signal, SignalStatus.SELECTED, selected=selected, sl=sl, tgt=tgt, rr=rr,
                 db=db, commit=False, selection=result)
@@ -510,6 +520,9 @@ class PaperEngine:
             return False
 
         pos_id, signal_id = entered.result
+        decision_evidence.note(position_id=pos_id, signal_id=signal_id, outcome="opened",
+                               recorded_entry_time=pos.entry_time, committed_at=decision_evidence.stamp(),
+                               selected_token=selected.token, actual_entry=actual_entry, quantity=qty)
         await _refresh_display_capital()
         self._publish_recorded(signal, signal_id, SignalStatus.SELECTED, TradingMode.PAPER)
         logger.info(
@@ -592,6 +605,8 @@ class PaperEngine:
                       status_reason: Optional[str] = None) -> None:
         """One no_trade_decisions row plus a SKIPPED signal linked to it. The
         recorders never raise: observability must not break trading."""
+        from app.services.trading import decision_evidence
+        decision_evidence.refused(reason)
         ntd_id = await no_trade.record_isolated(
             stage=stage, code=code, reason=reason, context=context or {},
             underlying=signal.underlying, strategy_name=signal.strategy_name)
@@ -1476,6 +1491,9 @@ class PaperEngine:
         the commit to the caller, so the entry section can keep the signal row and
         the position row in one transaction under the advisory lock."""
         from app.services.trading.mode_manager import mode_manager
+        from app.services.trading import decision_evidence
+        if status == SignalStatus.SKIPPED:
+            decision_evidence.refused(reason)
         cfg  = await mode_manager.get_config()
         mode = TradingMode(cfg.mode) if cfg else TradingMode.PAPER
 
@@ -1515,6 +1533,8 @@ class PaperEngine:
                 self._publish_recorded(signal, sig.id, status, mode, sig.skip_reason)
             else:
                 await session.flush()
+            if status == SignalStatus.SKIPPED:
+                decision_evidence.note(signal_id=sig.id, no_trade_id=no_trade_decision_id)
             return sig.id
 
         if db:

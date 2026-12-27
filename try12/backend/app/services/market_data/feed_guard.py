@@ -17,6 +17,8 @@ class FeedGuard:
         self.rejections = {}
         self.outages = {}
         self.recent = []
+        self.last_valid = {}
+        self.renewed = {}
         self.generation = 0
         self.last_close_s = self.last_reason = None
         self.last_binary = self.last_frame = self.last_ping = self.last_pong = None
@@ -42,6 +44,8 @@ class FeedGuard:
     def configure(self, anchors):
         self.expected = {str(t): (name, exchange) for t, name, exchange in anchors}
         self.watermarks.clear()
+        self.last_valid.clear()
+        self.renewed.clear()
         self.rejections.clear()
         self.reset()
 
@@ -84,6 +88,7 @@ class FeedGuard:
         if lag <= 5000:
             now = time.monotonic()
             self.good[key] = now
+            self.last_valid[key] = local
             self.future.pop(key, None)
             if spot:
                 self.last_good = now
@@ -126,7 +131,8 @@ class FeedGuard:
             # Futures trade less frequently than cash index updates.
             warn, limit = (10, 20) if self.expected.get(key, ("", "NSE"))[1] == "NSE" else (30, 60)
             if age >= warn or (silence >= 3 and age >= 3):
-                self.outages.setdefault(key, local)
+                last = self.last_valid.get(key)
+                self.outages.setdefault(key, last if last and last.date() == local.date() else local)
             if age >= limit and now - self.future.get(key, -100) > 5:
                 retry = True
         self.stale = bool(self.outages or self.expected.keys() - self.good.keys())
@@ -146,6 +152,20 @@ class FeedGuard:
         self.recycling = True
         return True
 
+    def renewal(self):
+        """Retry one quiet anchor while other streams are delivering. No health reset."""
+        now = time.monotonic()
+        if (self.recycling or not self.in_session(datetime.now(IST))
+                or not any(now - t < 3 for t in self.good.values())):
+            return None
+        for key in self.outages:
+            if (key in self.expected and self.ages.get(key, 0) >= 10
+                    and now - self.future.get(key, -100) > 5
+                    and now - self.renewed.get(key, -100) >= 60):
+                self.renewed[key] = now
+                return self.expected[key][1], key
+        return None
+
     def status(self):
         now = time.monotonic()
         def elapsed(stamp):
@@ -161,6 +181,7 @@ class FeedGuard:
                     awaiting_streams=sorted(self.expected.keys() - self.good.keys()),
                     seconds_since_good_spot=age, reconnect_requests=self.recoveries,
                     streams={t: dict(symbol=name, age_s=self.ages.get(t), lag_ms=self.lags.get(t),
+                                     last_renewal_age_s=elapsed(self.renewed.get(t)),
                                      stale_since=self.outages[t].isoformat() if t in self.outages else None)
                              for t, (name, _) in self.expected.items()},
                     outages=self.recent)

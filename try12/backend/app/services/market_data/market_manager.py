@@ -181,6 +181,8 @@ def _verified_cache_times(cached, db, slots):
             continue
         expected = db[stamp]
         if (row.get("token", expected["token"]) != expected["token"]
+                or row.get("symbol", expected.get("symbol")) != expected.get("symbol")
+                or row.get("interval", "ONE_MINUTE") != "ONE_MINUTE"
                 or not _valid_bar(row)
                 or any(float(row.get(k) or 0) != float(expected[k])
                        for k in ("open", "high", "low", "close", "volume"))):
@@ -206,6 +208,8 @@ async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_siz
     if local.weekday() >= 5 or end < start:
         return 0
     db = await _read_session_rows(token, start, end)
+    if option and any(row.get("symbol") != symbol for row in db.values()):
+        raise RuntimeError("Option recovery contract conflict")
     if not db:
         if status is not None:
             status["waiting_for_anchor"] = True
@@ -779,7 +783,8 @@ class MarketManager:
         """
         end = _chart_end(datetime.now(IST), self._broker_closes)
         self.chart_seed = dict(session=end.date().isoformat(), total=len(watchlist),
-                               pending=len(watchlist), failed=0, loaded=0)
+                               pending=len(watchlist), failed=0, loaded=0,
+                               verified_at_seed={}, failed_tokens=[])
         from_dt = f"{end.date()} 09:15"
         to_dt = end.strftime("%Y-%m-%d %H:%M")
 
@@ -791,12 +796,16 @@ class MarketManager:
             while history_budget.until > history_budget.clock() or history_budget.paused:
                 await asyncio.sleep(min(10., max(1., history_budget.until - history_budget.clock())))
             try:
-                await self._seed_one_token(token, symbol, from_dt, to_dt)
+                report = await self._seed_one_token(token, symbol, from_dt, to_dt)
                 self.chart_seed["loaded"] += 1
+                state = report["state"] if report else "unavailable"
+                counts = self.chart_seed["verified_at_seed"]
+                counts[state] = counts.get(state, 0) + 1
             except Exception as exc:
                 self.chart_seed["failed"] += 1
                 logger.warning("Chart seed for %s failed (%s)", token, type(exc).__name__)
                 failed.append(token)
+                self.chart_seed["failed_tokens"].append(str(token))
             self.chart_seed["pending"] -= 1
         errors = len(failed)
         if failed:
@@ -856,6 +865,7 @@ class MarketManager:
                         select(OHLC)
                         .where(
                             OHLC.token    == token,
+                            OHLC.symbol   == symbol,
                             OHLC.interval == "ONE_MINUTE",
                             OHLC.timestamp >= session_open_utc,
                             OHLC.timestamp <= session_end_utc,
@@ -892,6 +902,9 @@ class MarketManager:
                         if (t := try_normalize_candle_timestamp(c["timestamp"])) and start <= t <= end]
         if candle_dicts:
             await redis_cache.merge_option_history(token, candle_dicts)
+            from app.services.market_data.chart_integrity import inspect_key
+            return await inspect_key(redis_cache, str(token), symbol,
+                                     self._watch_expiry.get(str(token)), end)
         else:
             raise RuntimeError(f"No candle data (REST or DB) for token {token}")
 
