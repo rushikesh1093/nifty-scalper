@@ -31,7 +31,7 @@ def feature(at):
 def position(side="PE"):
     return Row(id=1, strategy_name="AFTERNOON_CONTINUATION", symbol="sample",
                option_type=side, entry_time=ENTRY, exit_time=ENTRY+6*MINUTE,
-               entry_price=100.00, exit_price=90.00, net_pnl=-560.00,
+               entry_price=100.00, exit_price=90.00, net_pnl=-570.00,
                exit_reason="SL", exit_fill_source="LTP_GAP", entry_fill_source="ASK")
 
 
@@ -47,7 +47,7 @@ def test_dec24_trade_with_gap_and_later_snapshot():
     assert trade["event"]["level"] == 25307.5
     assert trade["event"]["confirmed"] == START+40*MINUTE
     assert trade["event"]["quality"] == "gap"
-    assert trade["net"] == -560.00 and trade["fill"] == "LTP_GAP"
+    assert trade["net"] == -570.00 and trade["fill"] == "LTP_GAP"
 
 
 def test_bull_trap_only_matches_call():

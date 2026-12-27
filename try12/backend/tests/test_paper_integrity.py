@@ -58,8 +58,8 @@ def test_dec24_reconciliation():
     p = position()
     assert execution(p)["reconciled"] is None
     vars(p).update(actual_entry=100.20, actual_exit=89.80, quantity=50,
-                   gross_pnl=-510.00, brokerage=40, statutory_charges=10.00)
-    assert execution(p)["reconciled"] and execution(p)["computed_net"] == -560.00
+                   gross_pnl=-520.00, brokerage=40, statutory_charges=10.00)
+    assert execution(p)["reconciled"] and execution(p)["computed_net"] == -570.00
     p.net_pnl += 1
     assert execution(p)["reconciled"] is False
     p.brokerage = None
