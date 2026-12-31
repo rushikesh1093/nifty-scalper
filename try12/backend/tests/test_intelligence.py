@@ -187,6 +187,7 @@ def test_alerts():
 
 def test_full_day_and_http(root, monkeypatch):
     # The synthetic universe in this test contains just ITEM.
+    monkeypatch.setattr(c, "EXPECTED_EXPIRIES", {"NIFTY": 1})
     monkeypatch.setattr(c, "EXPECTED_CONTRACTS", 1)
     start = AT.replace(hour=9, minute=15)
     with closing(c.connect(root)) as db:

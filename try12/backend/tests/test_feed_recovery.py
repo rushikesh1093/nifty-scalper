@@ -55,6 +55,47 @@ def test_slow_cache_never_blocks_raw_or_reorders_quotes(monkeypatch):
     asyncio.run(asyncio.wait_for(check(), 4))
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blocked", [False, True])
+async def test_recovery_burst_2307(monkeypatch, blocked):
+    """A buffered socket can return an entire burst without yielding to Redis."""
+    manager = mm.MarketManager()
+    gate = asyncio.Event()
+    raw, sent = [], []
+
+    async def push(item):
+        raw.append(item.ltp)
+
+    async def publish(batch):
+        if blocked:
+            await gate.wait()
+        sent.extend(row["ltp"] for row in batch)
+
+    monkeypatch.setattr(mm.tick_writer, "push", push)
+    monkeypatch.setattr(mm.redis_cache, "publish_batch", publish)
+    pub = manager.publisher
+    pub.start()
+    expected = list(range(24000, 24000 + 2307))
+    try:
+        for price in expected:
+            item = tick()
+            item.ltp = price
+            await manager._on_tick(item)
+        assert raw == expected
+        assert pub.overflow == 0
+        if blocked:
+            assert not sent
+        else:
+            # Extra queue space alone would still starve the publisher.
+            assert sent and pub.peak_pending < len(expected) // 2
+    finally:
+        gate.set()
+        await pub.stop()
+    assert sent == expected
+    assert pub.expired == pub.skipped == pub.failed == 0
+    assert pub.queue.empty()
+
+
 def test_bounded_queue_failure_and_recovery():
     async def check():
         send = AsyncMock(side_effect=[OSError(), None])

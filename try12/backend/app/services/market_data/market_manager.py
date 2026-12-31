@@ -8,9 +8,12 @@ MarketManager — orchestrates the full market data pipeline:
 Call market_manager.startup() from FastAPI lifespan.
 """
 import asyncio
+import json
 import logging
 import math
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 from typing import Optional
 
 import httpx
@@ -24,6 +27,7 @@ from app.services.broker.angel_client import angel_client
 from app.services.broker.instrument_sync import sync_instruments, get_active_expiries, get_option_tokens
 from app.services.cache.redis_client import redis_cache
 from app.runtime.context import trading_day
+from app.services.market_data import candle_reconciliation as reconciliation
 from app.services.market_data.feed import market_feed, TickData
 from app.services.market_data.tick_writer import tick_writer
 from app.services.market_data.tick_publisher import TickPublisher
@@ -141,6 +145,34 @@ async def _read_session_rows(token, start, end):
         return rows
 
 
+async def _verified_history(requested, token, symbol, exchange, history_token, lot_size):
+    candles = await angel_client.get_candle_data(
+        exchange=exchange, symbol_token=history_token, interval="ONE_MINUTE",
+        from_date=min(requested).strftime("%Y-%m-%d %H:%M"),
+        to_date=max(requested).strftime("%Y-%m-%d %H:%M"))
+    verified = {}
+    for row in candles:
+        if not isinstance(row, (list, tuple)) or len(row) < 6:
+            raise ValueError("Malformed broker candle")
+        stamp = datetime.fromisoformat(str(row[0]))
+        if stamp.tzinfo is None:
+            raise ValueError("Ambiguous broker time")
+        t = stamp.astimezone(IST)
+        if t not in requested:
+            continue
+        bar = dict(token=token, symbol=symbol, interval="ONE_MINUTE",
+                   timestamp=t.isoformat(), open=row[1], high=row[2],
+                   low=row[3], close=row[4], volume=row[5])
+        if (t in verified or not _valid_bar(bar)
+                or not all(isinstance(v, (float, int)) and not isinstance(v, bool) for v in row[1:6])
+                or not float(row[5]).is_integer()):
+            raise ValueError("Duplicate or invalid broker candle")
+        if exchange == "NFO":
+            bar["volume"] = int(float(row[5])) * lot_size
+        verified[t] = bar
+    return verified
+
+
 async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_size=1, expected=None,
                                   option=False, audit=None, status=None):
     """Recover closed session holes. Never interpolate, replace a bar or emit a tick."""
@@ -196,38 +228,17 @@ async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_siz
         status["comparison_only"] = bool(compare and not missing and not (slots - cache_times))
         status["unconfirmed"] = len(compare)
     if requested:
-        candles = await angel_client.get_candle_data(
-            exchange=exchange, symbol_token=history_token, interval="ONE_MINUTE",
-            from_date=min(requested).strftime("%Y-%m-%d %H:%M"),
-            to_date=max(requested).strftime("%Y-%m-%d %H:%M"))
-        verified = {}
-        for row in candles:
-            if not isinstance(row, (list, tuple)) or len(row) < 6:
-                raise ValueError("Malformed broker candle")
-            stamp = datetime.fromisoformat(str(row[0]))
-            if stamp.tzinfo is None:
-                raise ValueError("Ambiguous broker time")
-            t = stamp.astimezone(IST)
-            if t not in requested:
-                continue
-            bar = dict(token=token, symbol=symbol, interval="ONE_MINUTE",
-                       timestamp=t.isoformat(), open=row[1], high=row[2],
-                       low=row[3], close=row[4], volume=row[5])
-            if (t in verified or not _valid_bar(bar)
-                    or not all(isinstance(v, (float, int)) and not isinstance(v, bool) for v in row[1:6])
-                    or not float(row[5]).is_integer()):
-                raise ValueError("Duplicate or invalid broker candle")
-            if exchange == "NFO":
-                bar["volume"] = int(float(row[5])) * lot_size
-            verified[t] = bar
+        verified = await _verified_history(requested, token, symbol, exchange, history_token, lot_size)
         if compare and status is not None:
             for t in sorted(compare):
                 if t not in verified:
                     continue
-                fields = [k for k in ("open", "high", "low", "close", "volume")
-                          if db[t][k] != verified[t][k]]
-                if fields:
-                    status.setdefault("discrepancies", {})[t.isoformat()] = fields
+                if option:
+                    fields = [k for k in reconciliation.FIELDS if db[t][k] != verified[t][k]]
+                    if fields:
+                        status.setdefault("discrepancies", {})[t.isoformat()] = fields
+                else:
+                    reconciliation.observe(status, t, db[t], verified[t], local)
                 status["compared"] = status.get("compared", 0) + 1
                 audit.discard(t)
             status["unconfirmed"] = len(compare - verified.keys())
@@ -243,6 +254,19 @@ async def recover_session_minutes(token, symbol, now, *, exchange="NSE", lot_siz
             if not await fill_ohlc_gaps([verified[t] for t in sorted(missing)], exchange):
                 raise RuntimeError("Candle insertion failed")
             db = await _read_session_rows(token, start, end)
+    # Recheck only on an otherwise idle pass. A diagnostic request must never
+    # interfere with gap repair, cache writes or live-feed readiness.
+    if not requested and not option and status is not None and not (slots - cache_times):
+        pending = reconciliation.due(status, local) & slots & db.keys()
+        if pending:
+            error = None
+            try:
+                history = await _verified_history(pending, token, symbol, exchange, history_token, lot_size)
+            except Exception as exc:
+                history, error = {}, type(exc).__name__
+                logger.warning("Candle recheck deferred for %s (%s)", symbol, error)
+            for t in sorted(pending):
+                reconciliation.observe(status, t, db[t], history.get(t), local, error)
     absent = slots - cache_times
     if slots - db.keys() or any(not _valid_bar(db[t]) for t in absent):
         raise RuntimeError("Unverified candle after database readback")
@@ -441,7 +465,42 @@ class MarketManager:
         except Exception as exc:                 # never takes the app down
             logger.warning("Background option history seed failed: %s", exc)
 
+    def _load_reconciliation(self, anchors, day):
+        if not settings.LOG_DIR:
+            return
+        for token, symbol, _ in anchors:
+            path = Path(settings.LOG_DIR) / f"candle-audit-{day}-{token}.json"
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                reconciliation.validate_snapshot(data, day, token, symbol)
+                self.recovery[symbol] = dict(day=str(day), symbol=symbol, recovered=0,
+                                             discrepancies=data["discrepancies"],
+                                             reconciliation=data["reconciliation"])
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+                logger.warning("Cannot restore candle evidence for %s: %s", symbol, exc)
+                self.recovery[symbol] = dict(day=str(day), symbol=symbol, recovered=0,
+                                             audit_error="Could not restore candle evidence")
+
+    def _save_reconciliation(self, token, status):
+        if not settings.LOG_DIR:
+            return
+        path = Path(settings.LOG_DIR) / f"candle-audit-{status['day']}-{token}.json"
+        data = {k: status[k] for k in ("day", "symbol", "discrepancies", "reconciliation")}
+        data["token"] = token
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(data, allow_nan=False), encoding="utf-8")
+            tmp.replace(path)
+            status.pop("audit_error", None)
+        except (OSError, ValueError, TypeError) as exc:
+            logger.warning("Cannot save candle evidence for %s: %s", token, exc)
+            status["audit_error"] = "Could not save candle evidence"
+
     async def _repair_minutes(self, anchors):
+        self._load_reconciliation(anchors, datetime.now(IST).date())
         while True:
             await asyncio.sleep(60)
             now = datetime.now(IST)
@@ -451,7 +510,7 @@ class MarketManager:
             for token, symbol, exchange in anchors:
                 # Publish one completed check. Do not mix the previous HTTP
                 # failure with the next check's partially updated fields.
-                status = dict(self.recovery.get(symbol, {"recovered": 0}))
+                status = deepcopy(self.recovery.get(symbol, {"recovered": 0}))
                 status.pop("http_status", None)
                 status["checked"] = now.isoformat()
                 try:
@@ -461,6 +520,11 @@ class MarketManager:
                     if isinstance(exc, httpx.HTTPStatusError):
                         status["http_status"] = exc.response.status_code
                     logger.warning("Minute recovery deferred for %s (%s)", symbol, type(exc).__name__)
+                previous = self.recovery.get(symbol, {})
+                if status.get("reconciliation") and (
+                        status["reconciliation"] != previous.get("reconciliation")
+                        or status.get("audit_error") == "Could not save candle evidence"):
+                    self._save_reconciliation(token, status)
                 self.recovery[symbol] = status
 
     async def shutdown(self):
@@ -533,6 +597,7 @@ class MarketManager:
             self.publisher.submit(tick_dict)
             self._published[tick.token] = (tick.received_at, tick.exchange_ts or exchanged)
             await tick_writer.push(tick)
+            await self.publisher.yield_if_backlogged()
             return
 
         try:

@@ -154,3 +154,153 @@ def test_quarantine_keeps_a_day_whose_backup_fails(sqlite_db, tmp_path, monkeypa
     with pytest.raises(RuntimeError):
         run(tr.quarantine_days(sqlite_db, [date(2026, 10, 5)], tmp_path, "bad"))
     assert _count(sqlite_db) == 5
+
+
+def _archived(path):
+    with gzip.open(path, "rt", newline="", encoding="utf-8") as f:
+        return [(int(r["id"]), r["token"], float(r["ltp"])) for r in csv.DictReader(f)]
+
+
+def _interrupt_cleanup(factory, folder, monkeypatch, *, batch=1):
+    """Raise after a real committed delete, leaving a partially drained day."""
+    from sqlalchemy.ext.asyncio import AsyncSession
+
+    commit = AsyncSession.commit
+    commits = 0
+
+    async def interrupt(session):
+        nonlocal commits
+        await commit(session)
+        commits += 1
+        if commits == batch:
+            raise InterruptedError("power loss after commit")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tr, "BATCH", 2)
+        patch.setattr(AsyncSession, "commit", interrupt)
+        result = run(tr.run_cleanup(factory, retention_days=30, backup_dir=folder, today=TODAY))
+    assert result.days_failed and "power loss" in result.days_failed[0][1]
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_retry_keeps_every_tick_after_partial_delete(sqlite_db, tmp_path, monkeypatch, batch):
+    day = TODAY - timedelta(days=31)
+    _add_ticks(sqlite_db, day, 5)
+    _add_ticks(sqlite_db, TODAY, 1)
+    _interrupt_cleanup(sqlite_db, tmp_path, monkeypatch, batch=batch)
+    path = tmp_path / f"ticks_{day}.csv.gz"
+    original = path.read_bytes()
+    assert _count(sqlite_db, day) == 5 - 2 * batch
+    result = run(tr.run_cleanup(sqlite_db, retention_days=30, backup_dir=tmp_path, today=TODAY))
+    assert not result.days_failed and result.rows_deleted == 5 - 2 * batch
+    assert _archived(path) == [(1, "T1", 100), (2, "T1", 101), (3, "T1", 102),
+                               (4, "T1", 103), (5, "T1", 104)]
+    assert path.read_bytes() == original
+    assert _count(sqlite_db) == _count(sqlite_db, TODAY) == 1
+
+
+def test_retry_preserves_late_ticks_and_prior_archive(sqlite_db, tmp_path, monkeypatch):
+    day = TODAY - timedelta(days=31)
+    _add_ticks(sqlite_db, day, 3)
+    _interrupt_cleanup(sqlite_db, tmp_path, monkeypatch)
+    _add_ticks(sqlite_db, day, 1, token="late")
+    result = run(tr.run_cleanup(sqlite_db, retention_days=30, backup_dir=tmp_path, today=TODAY))
+    assert not result.days_failed and result.rows_deleted == 2
+    assert _archived(tmp_path / f"ticks_{day}.csv.gz") == [
+        (1, "T1", 100), (2, "T1", 101), (3, "T1", 102), (4, "late", 100)]
+    assert _count(sqlite_db) == 0
+
+
+@pytest.mark.parametrize("damage", ["truncated", "conflicting"])
+def test_retry_refuses_damaged_backup(sqlite_db, tmp_path, monkeypatch, damage):
+    day = TODAY - timedelta(days=31)
+    _add_ticks(sqlite_db, day, 3)
+    _interrupt_cleanup(sqlite_db, tmp_path, monkeypatch)
+    path = tmp_path / f"ticks_{day}.csv.gz"
+    if damage == "truncated":
+        path.write_bytes(path.read_bytes()[:-6])
+    else:
+        path.write_bytes(gzip.compress(gzip.decompress(path.read_bytes()).replace(b"102.0", b"999.0")))
+    prior = path.read_bytes()
+    result = run(tr.run_cleanup(sqlite_db, retention_days=30, backup_dir=tmp_path, today=TODAY))
+    assert result.days_failed and result.rows_deleted == 0
+    assert path.read_bytes() == prior
+    assert _count(sqlite_db) == 1
+
+
+def test_repeat_quarantine_cannot_erase_the_only_copy(sqlite_db, tmp_path):
+    day = TODAY - timedelta(days=31)
+    _add_ticks(sqlite_db, day, 2)
+    run(tr.quarantine_days(sqlite_db, [day], tmp_path, "bad date"))
+    assert run(tr.quarantine_days(sqlite_db, [day], tmp_path, "retry")) == []
+    assert _archived(tmp_path / f"ticks_{day}.csv.gz") == [(1, "T1", 100), (2, "T1", 101)]
+
+
+def test_late_commit_below_max_id_survives_until_backed_up(sqlite_db, tmp_path, monkeypatch):
+    day = TODAY - timedelta(days=31)
+    _add_ticks(sqlite_db, day, 1)
+    original = tr._backup_day
+
+    async def add(tick_id):
+        async with sqlite_db() as db:
+            db.add(Tick(id=tick_id, token="new", symbol="S", exchange="NFO", ltp=200.0,
+                        timestamp=datetime.combine(day, datetime.min.time()) + timedelta(hours=5)))
+            await db.commit()
+
+    run(add(3))
+
+    async def interleaved(db, day, folder):
+        result = await original(db, day, folder)
+        # A concurrent transaction can commit an earlier sequence number late.
+        await db.rollback()  # release the SQLite read snapshot
+        await add(2)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tr, "_backup_day", interleaved)
+        first = run(tr.run_cleanup(sqlite_db, retention_days=30, backup_dir=tmp_path, today=TODAY))
+    assert not first.days_failed and first.rows_deleted == 2
+    assert _count(sqlite_db) == 1
+    again = run(tr.run_cleanup(sqlite_db, retention_days=30, backup_dir=tmp_path, today=TODAY))
+    assert not again.days_failed and again.rows_deleted == 1
+    assert _archived(tmp_path / f"ticks_{day}.csv.gz") == [
+        (1, "T1", 100), (2, "new", 200), (3, "new", 200)]
+
+
+def test_directory_sync_failure_blocks_first_delete_and_retry(sqlite_db, tmp_path, monkeypatch):
+    day = TODAY - timedelta(days=31)
+    _add_ticks(sqlite_db, day, 3)
+
+    def fail_sync(folder):
+        raise OSError("sync failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(tr, "_sync_directory", fail_sync, raising=False)
+        for _ in range(2):
+            result = run(tr.run_cleanup(sqlite_db, retention_days=30, backup_dir=tmp_path, today=TODAY))
+            assert result.days_failed and "sync failed" in result.days_failed[0][1]
+            assert _count(sqlite_db) == 3
+            assert len(_archived(tmp_path / f"ticks_{day}.csv.gz")) == 3
+    result = run(tr.run_cleanup(sqlite_db, retention_days=30, backup_dir=tmp_path, today=TODAY))
+    assert not result.days_failed and result.rows_deleted == 3
+
+
+def test_unreadable_archive_is_never_treated_as_missing(sqlite_db, tmp_path, monkeypatch):
+    day = TODAY - timedelta(days=31)
+    _add_ticks(sqlite_db, day, 3)
+    _interrupt_cleanup(sqlite_db, tmp_path, monkeypatch)
+    path = tmp_path / f"ticks_{day}.csv.gz"
+    before = path.read_bytes()
+    exists, original_open = tr.Path.exists, gzip.open
+
+    def unavailable(file, *args, **kwargs):
+        if file == path:
+            raise PermissionError("archive inaccessible")
+        return original_open(file, *args, **kwargs)
+
+    # Python 3.14 exists() may return False on any filesystem error.
+    monkeypatch.setattr(tr.Path, "exists", lambda p: p != path and exists(p))
+    monkeypatch.setattr(gzip, "open", unavailable)
+    result = run(tr.run_cleanup(sqlite_db, retention_days=30, backup_dir=tmp_path, today=TODAY))
+    assert result.days_failed and _count(sqlite_db) == 1
+    assert path.read_bytes() == before

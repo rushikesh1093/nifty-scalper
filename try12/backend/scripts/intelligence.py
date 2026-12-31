@@ -7,11 +7,13 @@ import math
 from types import SimpleNamespace
 
 from app.services.trading import fills
+from app.services.trading.option_selector import choose_expiry
 import shutil
 import socket
 import sqlite3
 from contextlib import asynccontextmanager, closing
 from datetime import date, datetime
+from itertools import groupby
 from pathlib import Path
 
 import httpx
@@ -34,7 +36,8 @@ from scripts.observer_metrics import P, local, metrics
 ROOT = TRIAL.parents[1] / "intelligence_data"
 SHADOW = TRIAL.parents[1] / "shadow_data" / "momentum.sqlite3"
 LOG = logging.getLogger("intelligence")
-EXPECTED_CONTRACTS = 168
+EXPECTED_EXPIRIES = {"NIFTY": 2, "BANKNIFTY": 2}
+EXPECTED_CONTRACTS = 42 * sum(EXPECTED_EXPIRIES.values())
 SLOTS = {
     "08:55": "Database, Redis and authentication",
     "09:05": "Contracts and profiles",
@@ -112,25 +115,49 @@ async def capture(cache, items, now=None):
     return data
 
 
+def eligible_groups(groups, at):
+    """All banded expiries, or the selector's morning fallback if none qualify."""
+    selected = set()
+    for name in EXPECTED_EXPIRIES:
+        expiries = {date.fromisoformat(str(exp)) for index, exp in groups if index == name and exp}
+        # Ask the same selector about each multi-day expiry so research
+        # coverage includes every permitted band, not just its first choice.
+        policy = dict(today=at.date(), now_t=at.time(), underlying=name, tp=P)
+        banded = {exp for exp in expiries if (exp - at.date()).days >= 2
+                  and choose_expiry([exp], **policy).expiry is not None}
+        if not banded:
+            fallback = choose_expiry(sorted(expiries), **policy).expiry
+            if fallback:
+                banded.add(fallback)
+        selected.update((name, exp.isoformat()) for exp in banded)
+    return selected
+
+
+def quote_issue(row):
+    if not row[15]:
+        return "missing"
+    age = row[17]
+    if age is None or not 0 <= age <= P.stale_tick_seconds:
+        return "stale"
+    bid, ask, ltp = row[8:11]
+    if not bid or not ask or not 0 < bid <= ask:
+        return "invalid_pair"
+    if not ltp or ltp <= 0:
+        return "invalid_ltp"
+    return None if row[-1] else "wide"
+
+
 def capture_summary(rows, now):
     """Separate market data delivery from the stricter paper quote filter."""
-    fresh, valid, wide, bad_ltp = set(), set(), set(), set()
-    for row in rows:
-        token = row[1]
-        bid, ask, ltp = row[8:11]
-        age = row[17]
-        # sample() normalizes non-finite prices to None. Keep its stored
-        # validity and the token list used for open positions unchanged.
-        if row[-1]:
-            valid.add(token)
-        if (age is None or not 0 <= age <= P.stale_tick_seconds
-                or not bid or not ask or not 0 < bid <= ask):
-            continue
-        fresh.add(token)
-        if not ltp or ltp <= 0:
-            bad_ltp.add(token)
-        elif not row[-1]:
-            wide.add(token)
+    groups = {(r[2], r[3]) for r in rows}
+    at = datetime.fromtimestamp(rows[0][0], IST) if rows else now
+    eligible = eligible_groups(groups, at)
+    trading = {r[1] for r in rows if (r[2], r[3]) in eligible}
+    reasons = {r[1]: quote_issue(r) for r in rows}
+    fresh = {token for token, reason in reasons.items() if reason in (None, "wide", "invalid_ltp")}
+    valid = {token for token, reason in reasons.items() if reason is None}
+    issues = {key: sorted(t for t, reason in reasons.items() if reason == key)
+              for key in ("missing", "stale", "invalid_pair", "invalid_ltp", "wide")}
     return {
         "mode": "Recording",
         "expected": [r[1] for r in rows],
@@ -139,8 +166,12 @@ def capture_summary(rows, now):
         "fresh_tokens": sorted(fresh),
         "tokens": sorted(valid),
         "valid": len(valid),
-        "wide_tokens": sorted(wide),
-        "invalid_ltp": sorted(bad_ltp),
+        "quote_issues": issues,
+        "trading_contracts": len(trading),
+        "trading_valid": len(trading & valid),
+        "trading_wide": len(trading.intersection(issues["wide"])),
+        "wide_tokens": issues["wide"],
+        "invalid_ltp": issues["invalid_ltp"],
         "spread_limit": P.quote_max_spread_pct,
         "received": sum(bool(r[15]) for r in rows),
         "at": datetime.fromtimestamp(rows[0][0], IST).isoformat() if rows else now.isoformat(),
@@ -271,6 +302,24 @@ def cycle_stale(book, now):
     return (now - last).total_seconds() > 180
 
 
+def candle_alerts(recovery):
+    """Keep validation conservative even when the historical reference is stable."""
+    issues = []
+    for symbol, info in recovery.items():
+        if info.get("audit_error"):
+            issues.append(f"{symbol} {info['audit_error']}")
+        records = info.get("reconciliation") or {}
+        differences = info.get("discrepancies") or {}
+        confirmed = sum(records.get(key, {}).get("state") == "confirmed_difference"
+                        for key in differences)
+        if confirmed:
+            label = "live candle differs" if confirmed == 1 else "live candles differ"
+            issues.append(f"{symbol}: {confirmed} {label} from confirmed broker history")
+        if info.get("unconfirmed") or len(differences) > confirmed:
+            issues.append(f"{symbol} has unconfirmed or disputed candle evidence")
+    return issues
+
+
 def health(parts, books, cap, now):
     issues = []
     h = parts["health"]
@@ -293,9 +342,7 @@ def health(parts, books, cap, now):
         issues.append("Quote publisher under pressure")
     if (h.get("delivery") or {}).get("stale"):
         issues.append("Required market stream stalled")
-    if any(v.get("discrepancies") or v.get("unconfirmed")
-           for v in (h.get("minute_recovery") or {}).values()):
-        issues.append("Index or future has disputed candle evidence")
+    issues.extend(candle_alerts(h.get("minute_recovery") or {}))
     current = coverage(h, cap)
     if in_session(now) and current and current["missing"]:
         issues.append(f'{len(current["missing"])} current option tokens missing from subscription sends')
@@ -314,7 +361,9 @@ def health(parts, books, cap, now):
                 and in_session(now)
                 and t["token"] not in cap.get("tokens", [])
             ):
-                issues.append(label + " open contract missing valid quote")
+                reason = next((key for key, tokens in cap.get("quote_issues", {}).items()
+                               if str(t["token"]) in tokens), "missing")
+                issues.append(f"{label} open contract {t['token']} unverified ({reason.replace('_', ' ')})")
     # Workers wait after the signal window. Quote recording continues to 15:30.
     expect_worker = (in_session(now) and now.strftime("%H:%M") >= "09:20"
                      and session_window_open(now, settings.SESSION_START_IST, settings.SESSION_END_IST))
@@ -348,7 +397,13 @@ def health(parts, books, cap, now):
         if not cap.get("received"):
             issues.append("No option ticks")
         if now.strftime("%H:%M") >= "09:20" and (cap.get("fresh") or 0) < EXPECTED_CONTRACTS:
-            issues.append(f"Incomplete fresh bid/ask coverage ({cap.get('fresh') or 0}/{EXPECTED_CONTRACTS})")
+            details = cap.get("quote_issues", {})
+            for key, label in (("missing", "missing ticks"), ("stale", "stale or invalid timestamps"),
+                               ("invalid_pair", "invalid bid/ask pairs")):
+                if details.get(key):
+                    issues.append(f"Incomplete fresh bid/ask coverage: {len(details[key])} {label}")
+            if not details or cap.get("contracts") != EXPECTED_CONTRACTS:
+                issues.append(f"Incomplete fresh bid/ask coverage ({cap.get('fresh') or 0}/{EXPECTED_CONTRACTS})")
         if cap.get("invalid_ltp"):
             issues.append(f"{len(cap['invalid_ltp'])} fresh quotes missing a positive last price")
         if monitor.get("market", {}).get("status") != "OK":
@@ -423,13 +478,15 @@ def verified_stop_quote(trade):
 
 
 def session_coverage(db, now, report):
-    """Use the actual rotating contract set. Capture emits one row per
+    """Trading minutes require a valid snapshot across all eligible expiries.
+    Keep strict full-chain and fresh bid/ask counts independent.
+    Use the actual rotating contract set. Capture emits one row per
     expected token even when no tick exists. A batch must also meet the
     independent subscription count check, not just cover its own subset.
     """
     start = now.replace(hour=9, minute=15, second=0, microsecond=0).timestamp()
     end = now.replace(hour=15, minute=30, second=0, microsecond=0).timestamp()
-    valid_samples = minutes = complete = 0
+    valid_samples = 0
     by_token = {}
     for token, expected, valid in db.execute(
         """SELECT token, count(*), sum(ok) FROM
@@ -438,15 +495,39 @@ def session_coverage(db, now, report):
         (start, end),
     ):
         by_token[token] = {"expected_minutes": expected, "valid_minutes": valid}
-    for n, good, full in db.execute(
-        """SELECT sum(good), max(good), max(total=? AND good=total) FROM
-           (SELECT at, count(*) AS total, sum(valid) AS good FROM quotes
-            WHERE at>=? AND at<? GROUP BY at) GROUP BY cast(at/60 AS INTEGER)""",
-        (EXPECTED_CONTRACTS, start, end),
-    ):
-        valid_samples += n
-        minutes += int(good > 0)
-        complete += full
+    # Keep the full-chain metric. Never combine contracts from different snapshots.
+    batches = db.execute(
+        """SELECT at, name, expiry, count(*), sum(valid),
+                  sum(CASE WHEN age BETWEEN 0 AND ? AND bid > 0 AND ask >= bid
+                           THEN 1 ELSE 0 END)
+           FROM quotes WHERE at>=? AND at<? GROUP BY at,name,expiry ORDER BY at""",
+        (P.stale_tick_seconds, start, end))
+    strict_minutes, trading_minutes, fresh_minutes, any_valid = set(), set(), set(), set()
+    per_expiry = EXPECTED_CONTRACTS // sum(EXPECTED_EXPIRIES.values())
+    for timestamp, rows in groupby(batches, key=lambda row: row[0]):
+        groups = {(name, expiry): (n, good, fresh)
+                  for _, name, expiry, n, good, fresh in rows}
+        minute = int(timestamp // 60)
+        count, valid, fresh = map(sum, zip(*groups.values()))
+        valid_samples += valid
+        if valid:
+            any_valid.add(minute)
+        if count != EXPECTED_CONTRACTS:
+            continue
+        if valid == count:
+            strict_minutes.add(minute)
+        if fresh == count:
+            fresh_minutes.add(minute)
+        # Fail closed on an incomplete or malformed rotating chain.
+        if any(sum(index == name for index, _ in groups) != size
+               for name, size in EXPECTED_EXPIRIES.items()):
+            continue
+        if any(n != per_expiry for n, _, _ in groups.values()):
+            continue
+        eligible = eligible_groups(groups, datetime.fromtimestamp(timestamp, IST))
+        # Both chains must be present above, but either index may have no eligible expiry.
+        if eligible and all(groups[key][1] == groups[key][0] for key in eligible):
+            trading_minutes.add(minute)
     gaps = []
     for name, book in report.items():
         for t in book["trades"]:
@@ -473,8 +554,10 @@ def session_coverage(db, now, report):
             ).fetchone()[0]
             if covered != last - first + 1:
                 gaps.append([name, t["id"], "missing contract minute"])
-    return {"valid_samples": valid_samples, "minutes_with_quotes": minutes,
-            "complete_minutes": complete, "contracts": by_token, "trade_gaps": gaps,
+    return {"valid_samples": valid_samples, "minutes_with_quotes": len(any_valid),
+            "complete_minutes": len(strict_minutes),
+            "fresh_minutes": len(fresh_minutes),
+            "trading_minutes": len(trading_minutes), "contracts": by_token, "trade_gaps": gaps,
             "outages": quote_outages(db, start, end)}
 
 
@@ -513,7 +596,10 @@ def validation_reasons(report, issues, checks, coverage):
             reasons.append(slot + " check missing")
         elif checks[slot]:
             reasons.append(slot + " check failed")
-    if coverage["complete_minutes"] < 350:
+    if "trading_minutes" in coverage:
+        if coverage["trading_minutes"] < 350:
+            reasons.append("Fewer than 350 complete trading-expiry quote minutes")
+    elif coverage["complete_minutes"] < 350:
         reasons.append("Fewer than 350 complete quote minutes")
     if coverage["trade_gaps"]:
         reasons.append("Incomplete execution evidence")
@@ -582,7 +668,12 @@ def archive(db, now, data, issues, cap, evidence=None):
     dates = []
     for d, body in db.execute("SELECT day,body FROM reports ORDER BY day"):
         r = json.loads(body)
-        dates.append({"day": d, "eligible": r["eligible"]})
+        cov = r.get("coverage", {})
+        dates.append({"day": d, "eligible": r["eligible"],
+                      "reasons": r.get("validation_reasons", []),
+                      "coverage": {k: cov.get(k) for k in (
+                          "trading_minutes", "complete_minutes", "fresh_minutes", "minutes_with_quotes",
+                          "trade_gaps")}})
         if r["eligible"]:
             records.append(
                 {"day": d, **{k: v["metrics"]["net"] for k, v in r["books"].items()}}

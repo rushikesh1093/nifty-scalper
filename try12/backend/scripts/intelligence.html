@@ -64,12 +64,26 @@ function render(){
  table('Skipped signals','The first ranked strike or an ATM proxy uses the inferred expiry. Missing observations stay blank. This benchmark ignores strategy exits and portfolio limits.',['Account','Signal','Strategy','Basis','Contract','Status','Net estimate','Reason'],rows('skipped',r=>[stamp(r.at),r.strategy,r.basis,r.contract,r.state,rs(r.net),r.reason]));
  table('Decision counts today','Includes checks before a signal exists. These counts are separate from skipped trades.',['Account','Stage','Code','Count'],rows('gates',r=>[r.stage,r.code,r.count]));break;
  case 2:
+ if(q.quote_issues){
+ const issues=q.quote_issues;
+ table('Quote quality','All tracked contracts. Wide spreads fail the price filter even when quotes are fresh.',
+ ['Condition','Count','Affected tokens'],[
+ ['Missing tick',issues.missing],['Stale or invalid timestamp',issues.stale],
+ ['Invalid bid/ask',issues.invalid_pair],['Invalid last price',issues.invalid_ltp],
+ ['Wide spread above '+q.spread_limit+'%',issues.wide]
+ ].map(([label,tokens])=>[label,tokens.length,tokens.join(', ')||'None']));
+ }
  table('Option recorder · '+q.mode,(q.contracts??'—')+' contracts / '+(q.fresh??'—')+' fresh bid/ask pairs / '+(q.valid??'—')+' valid quotes / '+q.samples.toLocaleString()+' samples today. Ten-second snapshots during session hours. Select a token for recent raw samples.',['Token','Index','Expiry','Strike','Side','Spot','LTP','Bid','Ask','Spread','Age (s)','Bid qty','Ask qty','OI','Volume','Valid'],q.latest.map(r=>[link(r.token,'/quotes/'+r.token),r.name,r.expiry,r.strike,r.side,r.spot,r.ltp,r.bid,r.ask,pct(r.spread),r.age?.toFixed(1),r.bid_qty,r.ask_qty,r.oi,r.volume,r.valid?'Yes':'No']),'No samples today. Recording runs on weekdays from 09:15 to 15:30 IST.');break;
  case 3:table('Entry quality','Delay runs from signal to fill. Drift is the paid premium above the last fresh pre-signal ask, multiplied by quantity.',['Account','Entry','Strategy','Option','Fill','Source','Delay (s)','Drift','Slippage','Selection'],rows('trades',r=>[stamp(r.entry),r.strategy,r.symbol,rs(r.buy),r.entry_source,r.delay,rs(r.drift),pct(r.entry_slip),r.fallback?'Fallback':r.retry?'Retry':'Standard']));break;
  case 4:table('Exit efficiency','MFE and MAE use sampled bids relative to entry. Capture and giveback use gross profit. Post-exit columns show bid changes in rupees for the original quantity.',['Account','Exit','Option','Reason','Net','Samples','MFE','MAE','Capture','Giveback','+5 min','+10 min','+15 min'],rows('trades',r=>[stamp(r.exit),r.symbol,r.reason,rs(r.net),r.ticks,rs(r.mfe),rs(r.mae),pct(r.capture),rs(r.giveback),...[5,10,15].map(n=>rs(r.post[n]))]));break;
  case 5:table('Worker health','Backend '+(d.health??'unknown')+' / '+(d.subscriptions??'—')+' subscriptions / '+q.mode+'. Evaluations reset daily.',['Worker','Latest cycle','Evaluations','Guards'],books.map(k=>[k,stamp(d.books[k]?.cycle),d.books[k]?.evaluated,d.books[k]?(d.books[k].guards.join(' · ')||'Clear'):'Unavailable']));
  table('Weekday checks','Scheduled in IST. Missing checks are never backfilled as healthy.',['Time','Check','Observed','Outcome'],d.schedule.map(r=>[r.slot,r.task,stamp(r.check?.at),r.check?(r.check.alerts.join(' / ')||'Clear'):'Unobserved']));break;
  case 6:table('Today','Current session in IST. A report is saved at 15:35 on weekdays.',['Account','Signals','Entries','Open','Net','Drawdown'],Object.entries(d.today).map(([k,b])=>[k,b.signals,b.metrics.entries,b.metrics.open,rs(b.metrics.net),rs(b.metrics.drawdown)]));
+ table('Quote coverage in minutes','Each minute requires one simultaneous snapshot. Trading covers eligible expiries. Full chain includes research contracts. Fresh pairs allow wide spreads. A dash means the archived report predates this metric.',
+ ['Day','Trading / 375','Full chain / 375','Fresh pairs / 375','Any valid / 375','Execution gaps','Validation issues'],
+ [...d.reports].reverse().map(r=>[r.day,r.coverage?.trading_minutes,r.coverage?.complete_minutes,
+ r.coverage?.fresh_minutes,r.coverage?.minutes_with_quotes,
+ r.coverage?.trade_gaps?.map(g=>g.join(' · ')).join(' / ')||'—',r.reasons?.join(' / ')||'—']));
  table('Report archive','Open a report to inspect positions, fees, rejected signals and reconciliation checks.',['Day','Validation','Report'],[...d.reports].reverse().map(r=>[r.day,r.eligible?'Included':'Excluded',link('Open JSON','/report/'+r.day)]),'No weekday reports saved yet.');break;
  case 8:{
  const w=d.writer,c=d.coverage;
@@ -83,6 +97,10 @@ function render(){
  ['Write failures / cache gaps',w?[w.failures,w.cache_errors].join(' / '):null,'Inspect logs and compare stored minutes'],
  ['Expected / sent / fresh',c?[c.expected,c.sent,c.fresh].join(' / '):null,d.live?'Current strike window':'Outside session'],
  ['Missing subscription sends',c?(c.missing.join(', ')||'None'):null,'Token IDs'],
+ ['Eligible expiry quotes',q.trading_contracts==null?null:q.trading_valid+' / '+q.trading_contracts,'Valid quotes in trading expiries'],
+ ['Missing ticks',q.quote_issues?.missing.length,'No tick received'],
+ ['Stale quotes',q.quote_issues?.stale.length,'Age exceeded or timestamp invalid'],
+ ['Invalid bid/ask',q.quote_issues?.invalid_pair.length,'Missing side, nonpositive or crossed'],
  ['Valid for quote filter',d.recorder.valid??null,'Fresh pair, positive LTP and spread within limit'],
  ['Wide quotes',d.recorder.wide_tokens?.length??null,'Spread above '+(d.recorder.spread_limit??'—')+'% of midpoint. Fresh but excluded.'],
  ['Wide spread tokens',d.recorder.wide_tokens?.join(', ')||'None','Token IDs'],
@@ -100,12 +118,15 @@ function render(){
  ['Account','Stage','Reason','Count'],books.flatMap(k=>(d.books[k]?.gates||[]).map(g=>[k,g.stage,g.code,g.count])));
  break}
  case 7:table('Walk-forward validation · '+v.days+' eligible days','Select the account with the highest net over 20 eligible days, then measure the next five against Original. Ties follow account order. No account changes.',['Training start','Training end','Pick','Test start','Test end','Net','Original','Difference'],v.folds.map(r=>[r.train_from,r.train_to,r.pick,r.start,r.end,rs(r.net),rs(r.original),rs(r.delta)]),'Waiting for '+Math.max(0,v.needed-v.days)+' more eligible days.');
- panel('Eligibility','All accounts must evaluate strategies and finish flat. The day needs all scheduled observations, a clear reconciliation and at least 350 minutes with valid option samples. Skipped days are excluded.');break;
+ panel('Eligibility','All accounts must evaluate strategies and finish flat. The day needs all scheduled observations, a clear reconciliation and at least 350 minutes with simultaneous valid quotes across eligible expiries. Skipped days are excluded.');break;
  }}
 async function refresh(){
  try{const r=await fetch('/status',{cache:'no-store',signal:AbortSignal.timeout(6000)});const next=await r.json();
  if(!next.books||!(Math.abs(Date.now()-Date.parse(next.updated))<100000))throw Error(next.alerts?.join(' / ')||'No fresh data');
- d=next;$('mode').textContent=d.live?'Session window':'Outside session';$('stamp').textContent='Updated '+stamp(d.updated)+' IST · Refreshes every 30 seconds';$('warning').textContent=d.alerts.join('\n');const scroll=[...document.querySelectorAll('.scroll')].map(n=>[n.scrollLeft,n.scrollTop]);render();document.querySelectorAll('.scroll').forEach((n,i)=>n.scroll(...(scroll[i]||[0,0])));
+ d=next;$('mode').textContent=d.live?'Session window':'Outside session';$('stamp').textContent='Updated '+stamp(d.updated)+' IST · Refreshes every 30 seconds';const rec=d.recorder;
+ const wide=rec.wide_tokens?.length;
+ const notices=wide && rec.trading_wide!=null?['Wide spreads above '+rec.spread_limit+'% · '+wide+' contracts ('+rec.trading_wide+' in trading expiries). Outside the quote filter.']:[];
+ $('warning').textContent=[...d.alerts,...notices].join('\n');const scroll=[...document.querySelectorAll('.scroll')].map(n=>[n.scrollLeft,n.scrollTop]);render();document.querySelectorAll('.scroll').forEach((n,i)=>n.scroll(...(scroll[i]||[0,0])));
  }catch(e){$('mode').textContent='Unavailable';$('warning').textContent='Latest snapshot unavailable. '+e.message;d=null;render()}}
 refresh();setInterval(refresh,30000);
 </script></body></html>

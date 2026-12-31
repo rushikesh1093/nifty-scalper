@@ -7,7 +7,12 @@ logger = logging.getLogger(__name__)
 
 
 class TickPublisher:
-    def __init__(self, cache, capacity=2048):
+    # Room for a recovery burst (2,307 ticks plus 1,021 in the next second).
+    # Queue age still limits publication when Redis cannot catch up.
+    BATCH_SIZE = 128
+    YIELD_EVERY = 32
+
+    def __init__(self, cache, capacity=4096):
         self.cache = cache
         self.queue = asyncio.Queue(maxsize=capacity)
         self.failed = self.skipped = self.batches = 0
@@ -41,12 +46,18 @@ class TickPublisher:
         if self.queue.qsize() * 5 >= self.queue.maxsize * 4:
             self._pressure()
 
+    async def yield_if_backlogged(self):
+        """Let the ordered worker drain buffered frames without waiting for Redis."""
+        pending = self.queue.qsize()
+        if pending >= self.BATCH_SIZE and pending % self.YIELD_EVERY == 0:
+            await asyncio.sleep(0)
+
     async def run(self):
         while True:
             group = [await self.queue.get()]
             try:
                 # Drain immediately available updates without a per-tick network wait.
-                while len(group) < 128 and not self.queue.empty():
+                while len(group) < self.BATCH_SIZE and not self.queue.empty():
                     group.append(self.queue.get_nowait())
                 start = time.monotonic()
                 self.last_wait_ms = round(1000 * (start - group[0][0]), 2)

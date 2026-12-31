@@ -5,9 +5,9 @@ Runs once a day after the close (TICK_CLEANUP_TIME_IST) and once at startup when
 that time has already passed today. For every IST day older than the cutoff:
 
   1. stream the day's rows, in id order, to ``<TICK_BACKUP_DIR>/ticks_<day>.csv.gz``
-     (written to a temp file, then renamed);
-  2. re-read the backup and check its row count equals the day's count in the DB;
-  3. only then delete exactly those rows (id <= the last id backed up), in batches.
+     (written to a temporary file and published atomically).
+  2. preserve previously archived rows and verify the merged archive before publication.
+  3. delete only IDs present in the verified archive, in batches.
 
 A day whose backup cannot be written or verified is NOT deleted. Live trading
 never reads the ticks table (it uses Redis); only backtests and diagnostics do.
@@ -24,10 +24,13 @@ import gzip
 import logging
 import os
 import shutil
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import date, datetime, time as dtime, timedelta, timezone
+from itertools import islice
 from pathlib import Path
 from typing import Callable, Optional
+from uuid import uuid4
 
 from sqlalchemy import delete, func, select
 
@@ -65,52 +68,115 @@ def _plain(dt: Optional[datetime]) -> Optional[str]:
     return dt.astimezone(timezone.utc).isoformat()
 
 
+def _archive_rows(fh):
+    """Consume to EOF to check the gzip trailer as well as the CSV structure."""
+    reader = csv.reader(fh)
+    if next(reader, None) != COLUMNS:
+        raise ValueError("backup check failed: unexpected columns")
+    previous = 0
+    for row in reader:
+        if len(row) != len(COLUMNS) or int(row[0]) <= previous:
+            raise ValueError("backup check failed: malformed row or unordered tick ID")
+        previous = int(row[0])
+        yield previous, row
+    if not previous:
+        raise ValueError("backup check failed: empty archive")
+
+
+def _sync_directory(folder: Path) -> None:
+    """Persist the rename on POSIX. Windows does not support directory fsync."""
+    if os.name == "posix":
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 async def _backup_day(db, day: date, out_dir: Path) -> tuple[int, int, Path]:
-    """Write the day's ticks to a verified .csv.gz. Returns (rows, max_id, path)."""
+    """Merge by ID. Previously committed deletes may exist only in the archive."""
     lo, hi = _day_bounds(day)
     in_day = (Tick.timestamp >= lo, Tick.timestamp < hi)
     out_dir.mkdir(parents=True, exist_ok=True)
     final = out_dir / f"ticks_{day.isoformat()}.csv.gz"
-    tmp = final.with_suffix(".gz.tmp")
-    rows, last_id = 0, 0
-    with gzip.open(tmp, "wt", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(COLUMNS)
-        while True:
-            chunk = (await db.execute(select(Tick).where(*in_day, Tick.id > last_id)
-                                      .order_by(Tick.id).limit(BATCH))).scalars().all()
-            if not chunk:
-                break
-            for t in chunk:
-                w.writerow([_plain(v) if isinstance(v, datetime) else v
-                            for v in (getattr(t, c) for c in COLUMNS)])
-            rows += len(chunk)
-            last_id = chunk[-1].id
-            db.expunge_all()
-    # verify: what is in the file is what is in the DB for that day
-    with gzip.open(tmp, "rt", newline="", encoding="utf-8") as fh:
-        in_file = sum(1 for _ in csv.reader(fh)) - 1
-    in_db = (await db.execute(select(func.count()).select_from(Tick)
-                              .where(*in_day, Tick.id <= last_id))).scalar_one()
-    if in_file != rows or in_db != rows:
+    # Serialize publishers until the first delete commit in PostgreSQL.
+    if db.get_bind().dialect.name == "postgresql":
+        await db.execute(select(func.pg_advisory_xact_lock(0x5449434B, day.toordinal())))
+    rows = last_id = archived_only = added = 0
+    tmp = final.with_suffix(f".gz.{uuid4().hex}.tmp")
+    try:
+        with ExitStack() as stack:
+            try:
+                source = gzip.open(final, "rt", newline="", encoding="utf-8")
+            except FileNotFoundError:
+                prior = iter(())
+            else:
+                prior = _archive_rows(stack.enter_context(source))
+            old = next(prior, None)
+            fh = stack.enter_context(gzip.open(tmp, "xt", newline="", encoding="utf-8"))
+            writer = csv.writer(fh)
+            writer.writerow(COLUMNS)
+            while True:
+                chunk = (await db.execute(select(Tick).where(*in_day, Tick.id > last_id)
+                                          .order_by(Tick.id).limit(BATCH))).scalars().all()
+                if not chunk:
+                    break
+                for tick in chunk:
+                    while old and old[0] < tick.id:
+                        writer.writerow(old[1])
+                        archived_only += 1
+                        old = next(prior, None)
+                    row = [_plain(v) if isinstance(v, datetime) else "" if v is None else str(v)
+                           for v in (getattr(tick, c) for c in COLUMNS)]
+                    if old and old[0] == tick.id:
+                        if old[1] != row:
+                            raise ValueError(f"backup check failed: conflicting tick {tick.id}")
+                        old = next(prior, None)
+                    else:
+                        added += 1
+                    writer.writerow(row)
+                rows += len(chunk)
+                last_id = chunk[-1].id
+                db.expunge_all()
+            while old:
+                writer.writerow(old[1])
+                archived_only += 1
+                old = next(prior, None)
+        if not rows:
+            return 0, 0, final
+        in_db = (await db.execute(select(func.count()).select_from(Tick)
+                                  .where(*in_day, Tick.id <= last_id))).scalar_one()
+        if in_db != rows:
+            raise RuntimeError(f"backup check failed: exported {rows}, db {in_db}")
+        if added:
+            with gzip.open(tmp, "rt", newline="", encoding="utf-8") as fh:
+                in_file = sum(1 for _ in _archive_rows(fh))
+            if in_file != rows + archived_only:
+                raise RuntimeError(f"backup check failed: expected {rows + archived_only}, file {in_file}")
+            with tmp.open("r+b") as raw:
+                os.fsync(raw.fileno())
+            os.replace(tmp, final)
+        # A previous attempt may have published the file but failed to sync it.
+        _sync_directory(out_dir)
+        return rows, last_id, final
+    finally:
         tmp.unlink(missing_ok=True)
-        raise RuntimeError(f"backup check failed: wrote {rows}, file {in_file}, db {in_db}")
-    os.replace(tmp, final)
-    return rows, last_id, final
 
 
-async def _delete_day(db, day: date, max_id: int) -> int:
+async def _delete_day(db, day: date, path: Path) -> int:
+    """A sequence number below the high-water mark may have committed late."""
     lo, hi = _day_bounds(day)
+    # Keep the IN clause within the driver's parameter limit.
+    size = min(BATCH, 10_000)
     deleted = 0
-    while True:
-        ids = select(Tick.id).where(Tick.timestamp >= lo, Tick.timestamp < hi,
-                                    Tick.id <= max_id).limit(BATCH)
-        res = await db.execute(delete(Tick).where(Tick.id.in_(ids)))
-        await db.commit()
-        n = res.rowcount or 0
-        deleted += n
-        if n == 0:
-            return deleted
+    with gzip.open(path, "rt", newline="", encoding="utf-8") as fh:
+        ids = (key for key, _ in _archive_rows(fh))
+        while batch := list(islice(ids, size)):
+            res = await db.execute(delete(Tick).where(
+                Tick.timestamp >= lo, Tick.timestamp < hi, Tick.id.in_(batch)))
+            await db.commit()
+            deleted += res.rowcount or 0
+    return deleted
 
 
 def free_disk_gb(path: Path) -> Optional[float]:
@@ -135,18 +201,16 @@ async def run_cleanup(session_factory: Callable, *, retention_days: int, backup_
             day = oldest.astimezone(IST).date()
             while day < res.cutoff:
                 try:
-                    rows, max_id, path = await _backup_day(db, day, backup_dir)
+                    rows, _, path = await _backup_day(db, day, backup_dir)
                     if rows:
-                        res.rows_deleted += await _delete_day(db, day, max_id)
+                        res.rows_deleted += await _delete_day(db, day, path)
                         res.days_backed_up.append((day, rows, str(path)))
                         logger.info("Tick retention: %s backed up (%d rows -> %s) and deleted",
                                     day, rows, path.name)
-                    else:
-                        path.unlink(missing_ok=True)             # nothing that day
                 except Exception as exc:
                     await db.rollback()
                     res.days_failed.append((day, f"{type(exc).__name__}: {exc}"))
-                    logger.error("Tick retention: %s NOT deleted (backup failed): %s", day, exc)
+                    logger.error("Tick retention incomplete for %s: %s", day, exc)
                 # jump to the next day that HAS old ticks: probing every empty day
                 # costs a scan of the whole table each time (18M rows: ~15 s a day)
                 nxt = (await db.execute(select(func.min(Tick.timestamp)).where(
@@ -179,11 +243,10 @@ async def quarantine_days(session_factory: Callable, days, out_dir: Path,
     out_dir.mkdir(parents=True, exist_ok=True)
     async with session_factory() as db:
         for day in sorted(set(days)):
-            rows, max_id, path = await _backup_day(db, day, out_dir)
+            rows, _, path = await _backup_day(db, day, out_dir)
             if not rows:
-                path.unlink(missing_ok=True)
                 continue
-            deleted = await _delete_day(db, day, max_id)
+            deleted = await _delete_day(db, day, path)
             with open(out_dir / "QUARANTINE.txt", "a", encoding="utf-8") as fh:
                 fh.write(f"{datetime.now(IST).isoformat(timespec='seconds')}  {day}  "
                          f"{rows} rows -> {path.name}  ({deleted} deleted)  {reason}\n")

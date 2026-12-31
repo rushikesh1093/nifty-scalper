@@ -209,10 +209,12 @@ def health_checks(parts, now):
             issues.append(name + " instrument coverage incomplete")
         if u["gaps"]:
             issues.append(name + " missing one-minute candles")
-        if in_session(now) and any(
-            u["quotes"].get(k, 0) for k in ("no_tick", "stale", "crossed", "one_sided")
-        ):
-            issues.append(name + " has missing, stale or invalid option quotes")
+        if in_session(now):
+            for key, reason in (("no_tick", "missing ticks"), ("stale", "stale quotes"),
+                                ("crossed", "crossed quotes"), ("one_sided", "one-sided quotes")):
+                count = u["quotes"].get(key, 0)
+                if count:
+                    issues.append(f"{name} options: {count} {reason}")
         if u["usable"] == 0:
             issues.append(name + " no qualifying quotes")
     for key in ("current", "trial"):

@@ -25,7 +25,7 @@ from app.services.trading import paper_engine as pe
 from app.services.trading.no_trade import ReasonCode, Stage
 from app.services.trading.option_selector import OptionSelector
 from scripts import forward_trial as trial
-from scripts import shadow_stall
+from scripts import shadow_stall, shadow_pullback
 
 BOOK = Path(__file__).resolve().parents[1] / "shadow_data" / "momentum.sqlite3"
 MOM = "MOMENTUM_BURST"
@@ -295,7 +295,14 @@ async def lifespan(app):
     with trial.using(rc):
         pe.option_selector = ShadowSelector()
         pe.paper_engine = trial.sr.paper_engine = ShadowEngine()
-        await trial.sr.strategy_runner.start()
+        # This worker runs in its own process. Scope the factory to startup.
+        from unittest.mock import patch
+        with patch.object(trial.sr, "build_strategies", shadow_pullback.shadow_strategies):
+            await trial.sr.strategy_runner.start()
+        burst = trial.sr.strategy_runner.find_strategy("NIFTY", MOM)
+        if not isinstance(burst, shadow_pullback.ShallowPullback):
+            raise RuntimeError("Shadow pullback strategy missing")
+        app.state.burst = burst
         app.state.status = {"state": "Starting"}
         app.state.factory = factory
         app.state.costs = {
@@ -337,6 +344,9 @@ async def status():
         return dict(
             **data,
             account="momentum-shadow",
+            shallow_pullback=dict(enabled=True, threshold=shadow_pullback.THRESHOLD,
+                                  minutes=shadow_pullback.LIMIT,
+                                  pending=app.state.burst.pending is not None),
             capital=80000,
             shadow=shadow,
             costs=app.state.costs,
